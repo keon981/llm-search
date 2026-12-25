@@ -190,6 +190,7 @@ Keys
   FIRECRAWL_API_KEY     optional fetch fallback     (https://firecrawl.dev)
   TINYFISH_API_KEY      optional free search+fetch  (https://tinyfish.ai)
   EXA_API_KEY           optional semantic search    (https://exa.ai)
+  KEENABLE_API_KEY      optional semantic search    (https://keenable.ai)
 
 OAuth alternative
   llm-search login

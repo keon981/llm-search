@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -12,7 +13,7 @@ use crate::model::search::{
     ContentBlock, DetailedSearch, FetchOptions, SearchFilters, SearchMessage, SearchOptions,
     SearchRequest, SearchResponse, SearchTool,
 };
-use crate::model::source::{is_junk_title, merge_sources, FetchedPage, Source};
+use crate::model::source::{interleave_sources, is_junk_title, merge_sources, FetchedPage, Source};
 use crate::model::tool::{
     FetchFailure, GetSourcesOutput, SearchFallback, SourceLogEntry, WebFetchBatchOutput,
     WebFetchOutput, WebSearchInput, WebSearchOutput,
@@ -21,12 +22,21 @@ use crate::providers::brave::BraveProvider;
 use crate::providers::exa::ExaProvider;
 use crate::providers::firecrawl::FirecrawlProvider;
 use crate::providers::grok::GrokResponsesProvider;
+use crate::providers::keenable::KeenableProvider;
 use crate::providers::tavily::TavilyProvider;
 use crate::providers::tinyfish::TinyfishProvider;
+use crate::research::{
+    run_research, split_research_id, ResearchOutcome, ResearchProvider, ResearchTiming,
+};
 
 #[async_trait]
 pub trait AiProvider: Send + Sync {
     async fn search(&self, request: &SearchRequest) -> Result<SearchResponse>;
+
+    /// This provider as a research provider, when it is one.
+    fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -78,14 +88,8 @@ pub trait SourceProvider: Send + Sync {
         })
     }
 
-    /// Queue a research task (Tavily `POST /research`). `None` means the
-    /// provider has no research endpoint.
-    async fn research_start(&self, _body: &serde_json::Value) -> Option<Result<serde_json::Value>> {
-        None
-    }
-
-    /// Poll a research task (Tavily `GET /research/{id}`).
-    async fn research_get(&self, _id: &str) -> Option<Result<serde_json::Value>> {
+    /// This provider as a research provider, when it is one.
+    fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
         None
     }
 
@@ -117,6 +121,10 @@ pub trait SourceProvider: Send + Sync {
 impl AiProvider for GrokResponsesProvider {
     async fn search(&self, request: &SearchRequest) -> Result<SearchResponse> {
         GrokResponsesProvider::search(self, request).await
+    }
+
+    fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
+        Some(self)
     }
 }
 
@@ -185,12 +193,8 @@ impl SourceProvider for TavilyProvider {
         Some(self.crawl_with(url, params).await)
     }
 
-    async fn research_start(&self, body: &serde_json::Value) -> Option<Result<serde_json::Value>> {
-        Some(TavilyProvider::research_start(self, body).await)
-    }
-
-    async fn research_get(&self, id: &str) -> Option<Result<serde_json::Value>> {
-        Some(TavilyProvider::research_get(self, id).await)
+    fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
+        Some(self)
     }
 }
 
@@ -233,6 +237,10 @@ impl SourceProvider for BraveProvider {
             "Brave Search has no site-map endpoint".to_string(),
         ))
     }
+
+    fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
+        Some(self)
+    }
 }
 
 #[async_trait]
@@ -253,6 +261,10 @@ impl SourceProvider for FirecrawlProvider {
 
     async fn map(&self, url: &str, max_results: usize) -> Result<Vec<Source>> {
         FirecrawlProvider::search(self, url, max_results).await
+    }
+
+    fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
+        Some(self)
     }
 }
 
@@ -277,6 +289,10 @@ impl SourceProvider for TinyfishProvider {
         self.search(url, max_results, &SearchFilters::default())
             .await
     }
+
+    fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
+        Some(self)
+    }
 }
 
 #[async_trait]
@@ -287,7 +303,22 @@ impl SourceProvider for ExaProvider {
         max_results: usize,
         filters: &SearchFilters,
     ) -> Result<Vec<Source>> {
-        self.search(query, max_results, filters).await
+        self.search(query, None, max_results, filters).await
+    }
+
+    async fn search_detailed(
+        &self,
+        query: &str,
+        max_results: usize,
+        filters: &SearchFilters,
+        options: &SearchOptions,
+    ) -> Result<DetailedSearch> {
+        Ok(DetailedSearch {
+            sources: self
+                .search(query, options.objective.as_deref(), max_results, filters)
+                .await?,
+            ..DetailedSearch::default()
+        })
     }
 
     async fn fetch(&self, url: &str) -> Result<FetchedPage> {
@@ -297,7 +328,56 @@ impl SourceProvider for ExaProvider {
     async fn map(&self, url: &str, max_results: usize) -> Result<Vec<Source>> {
         // No native site-map endpoint; a search on the URL is the closest
         // discovery primitive (mirrors the Firecrawl impl above).
-        self.search(url, max_results, &SearchFilters::default())
+        self.search(url, None, max_results, &SearchFilters::default())
+            .await
+    }
+
+    fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl SourceProvider for KeenableProvider {
+    async fn search_sources(
+        &self,
+        query: &str,
+        max_results: usize,
+        filters: &SearchFilters,
+    ) -> Result<Vec<Source>> {
+        self.search(query, None, max_results, filters).await
+    }
+
+    async fn search_detailed(
+        &self,
+        query: &str,
+        max_results: usize,
+        filters: &SearchFilters,
+        options: &SearchOptions,
+    ) -> Result<DetailedSearch> {
+        Ok(DetailedSearch {
+            sources: self
+                .search(query, options.objective.as_deref(), max_results, filters)
+                .await?,
+            ..DetailedSearch::default()
+        })
+    }
+
+    async fn fetch(&self, url: &str) -> Result<FetchedPage> {
+        KeenableProvider::fetch(self, url).await
+    }
+
+    async fn fetch_batch(
+        &self,
+        urls: &[String],
+        _options: &FetchOptions,
+        _deadline: tokio::time::Instant,
+    ) -> Option<Result<crate::model::source::BatchFetch>> {
+        Some(KeenableProvider::fetch_batch(self, urls).await)
+    }
+
+    async fn map(&self, url: &str, max_results: usize) -> Result<Vec<Source>> {
+        self.search(url, None, max_results, &SearchFilters::default())
             .await
     }
 }
@@ -327,6 +407,8 @@ pub(crate) struct ProviderSpec {
     /// Whether the provider can fetch a page (`web_fetch`, inline
     /// enrichment). Search-only providers (Brave) are skipped there.
     supports_fetch: bool,
+    /// Whether the provider has a research API (`mode=research`).
+    supports_research: bool,
     /// Core providers appear in zero-source diagnostics even when
     /// unconfigured; optional ones are mentioned only when the operator names
     /// them in `LLM_SEARCH_SOURCE_PROVIDERS`. Keeps "I never set up Exa"
@@ -368,6 +450,7 @@ const TAVILY_SPEC: ProviderSpec = ProviderSpec {
     honors_hints: true,
     supports_map: true,
     supports_fetch: true,
+    supports_research: true,
     core: true,
 };
 
@@ -382,6 +465,7 @@ const EXA_SPEC: ProviderSpec = ProviderSpec {
     honors_hints: false,
     supports_map: false,
     supports_fetch: true,
+    supports_research: true,
     core: false,
 };
 
@@ -396,6 +480,7 @@ const TINYFISH_SPEC: ProviderSpec = ProviderSpec {
     honors_hints: false,
     supports_map: false,
     supports_fetch: true,
+    supports_research: true,
     core: false,
 };
 
@@ -410,6 +495,7 @@ const FIRECRAWL_SPEC: ProviderSpec = ProviderSpec {
     honors_hints: false,
     supports_map: false,
     supports_fetch: true,
+    supports_research: true,
     core: true,
 };
 
@@ -428,6 +514,22 @@ const BRAVE_SPEC: ProviderSpec = ProviderSpec {
     honors_hints: true,
     supports_map: false,
     supports_fetch: false,
+    supports_research: true,
+    core: false,
+};
+
+const KEENABLE_SPEC: ProviderSpec = ProviderSpec {
+    name: "keenable",
+    display: "Keenable",
+    enable_var: "KEENABLE_ENABLED",
+    key_var: "KEENABLE_API_KEY",
+    header: "x-keenable-api-key",
+    supports_filters: true,
+    supports_end_date: true,
+    honors_hints: false,
+    supports_map: false,
+    supports_fetch: true,
+    supports_research: false,
     core: false,
 };
 
@@ -438,13 +540,15 @@ const BRAVE_SPEC: ProviderSpec = ProviderSpec {
 /// because its search cannot honor filters. Brave sits last so Grok mode's
 /// enrichment/fallback behaves exactly as before unless every other provider
 /// came up empty; router mode (`LLM_SEARCH_PROVIDER=brave`) sets its own
-/// order. `LLM_SEARCH_SOURCE_PROVIDERS` overrides this order entirely.
-const CANONICAL_SOURCE_ORDER: [&ProviderSpec; 5] = [
+/// order. Keenable joined later and is appended, so adding its key changes no
+/// existing order. `LLM_SEARCH_SOURCE_PROVIDERS` overrides this order entirely.
+const CANONICAL_SOURCE_ORDER: [&ProviderSpec; 6] = [
     &TAVILY_SPEC,
     &EXA_SPEC,
     &TINYFISH_SPEC,
     &FIRECRAWL_SPEC,
     &BRAVE_SPEC,
+    &KEENABLE_SPEC,
 ];
 
 /// One instantiated provider in the source chain.
@@ -499,12 +603,15 @@ fn instantiate_source(
             .then(|| config.tinyfish_api_key.clone())
             .flatten()
             .map(|key| {
-                Arc::new(TinyfishProvider::with_client(
-                    http.clone(),
-                    config.tinyfish_search_api_url.clone(),
-                    config.tinyfish_fetch_api_url.clone(),
-                    key,
-                )) as Arc<dyn SourceProvider>
+                Arc::new(
+                    TinyfishProvider::with_client(
+                        http.clone(),
+                        config.tinyfish_search_api_url.clone(),
+                        config.tinyfish_fetch_api_url.clone(),
+                        key,
+                    )
+                    .with_research_api_url(config.tinyfish_research_api_url.clone()),
+                ) as Arc<dyn SourceProvider>
             }),
         "firecrawl" => config
             .firecrawl_enabled
@@ -528,6 +635,17 @@ fn instantiate_source(
                     key,
                 )) as Arc<dyn SourceProvider>
             }),
+        "keenable" => config
+            .keenable_enabled
+            .then(|| config.keenable_api_key.clone())
+            .flatten()
+            .map(|key| {
+                Arc::new(KeenableProvider::with_client(
+                    http.clone(),
+                    config.keenable_api_url.clone(),
+                    key,
+                )) as Arc<dyn SourceProvider>
+            }),
         _ => None,
     }
 }
@@ -539,6 +657,7 @@ fn provider_enabled(spec: &ProviderSpec, config: &Config) -> bool {
         "tinyfish" => config.tinyfish_enabled,
         "firecrawl" => config.firecrawl_enabled,
         "brave" => config.brave_enabled,
+        "keenable" => config.keenable_enabled,
         _ => false,
     }
 }
@@ -551,6 +670,7 @@ fn provider_key_set(spec: &ProviderSpec, config: &Config) -> bool {
         "tinyfish" => config.tinyfish_api_key.is_some(),
         "firecrawl" => config.firecrawl_api_key.is_some(),
         "brave" => config.brave_api_key.is_some(),
+        "keenable" => config.keenable_api_key.is_some(),
         _ => false,
     }
 }
@@ -572,17 +692,38 @@ pub fn validate_source_providers(config: &Config) -> Result<()> {
         ("LLM_SEARCH_SOURCE_PROVIDERS", &config.source_providers),
         ("LLM_SEARCH_QUICK_ORDER", &config.quick_order),
         ("LLM_SEARCH_DEEP_ORDER", &config.deep_order),
+        ("LLM_SEARCH_VERIFY_PROVIDERS", &config.verify_providers),
     ];
     for (var, names) in lists {
         for name in names {
             if !CANONICAL_SOURCE_ORDER.iter().any(|spec| spec.name == name) {
                 return Err(GrokSearchError::InvalidParams(format!(
-                    "unknown source provider \"{name}\" in {var} (valid: tavily, exa, tinyfish, firecrawl, brave)"
+                    "unknown source provider \"{name}\" in {var} (valid: tavily, exa, tinyfish, firecrawl, brave, keenable)"
                 )));
             }
         }
     }
+    let known = research_provider_names();
+    for name in &config.research_providers {
+        if !known.contains(&name.as_str()) {
+            return Err(GrokSearchError::InvalidParams(format!(
+                "\"{name}\" in LLM_SEARCH_RESEARCH_PROVIDERS has no research API (valid: {})",
+                known.join(", ")
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Every provider `mode=research` can use. Grok answers through its own
+/// engine provider, so it is not in the source chain.
+fn research_provider_names() -> Vec<&'static str> {
+    CANONICAL_SOURCE_ORDER
+        .iter()
+        .filter(|spec| spec.supports_research)
+        .map(|spec| spec.name)
+        .chain(["grok"])
+        .collect()
 }
 
 /// Provider order for `web_search` `mode=quick` / `mode=deep` over the active
@@ -1059,11 +1200,33 @@ impl SearchService {
     /// `web_search` entry point: the Brave / Tavily router by default, the
     /// original Grok pipeline when `LLM_SEARCH_PROVIDER=grok`.
     pub async fn web_search(&self, input: WebSearchInput) -> Result<WebSearchOutput> {
-        // Research runs on Tavily whatever the configured engine.
-        if input.mode.as_deref().map(str::trim) == Some("research") {
+        let research = input.mode.as_deref().map(str::trim) == Some("research");
+        let valid = if research {
+            research_provider_names()
+        } else {
+            CANONICAL_SOURCE_ORDER
+                .iter()
+                .map(|spec| spec.name)
+                .collect()
+        };
+        if let Some(name) = input
+            .providers
+            .iter()
+            .find(|name| !valid.contains(&name.as_str()))
+        {
+            return Err(GrokSearchError::InvalidParams(format!(
+                "web_search.providers: \"{name}\" cannot serve mode={} (valid: {})",
+                input.mode.as_deref().unwrap_or("quick"),
+                valid.join(", ")
+            )));
+        }
+        // Research runs on any engine.
+        if research {
             return self.research_search(input).await;
         }
         match self.config.search_engine {
+            // Naming providers asks for the router, whatever the engine.
+            _ if !input.providers.is_empty() => self.router_search(input).await,
             SearchEngine::Brave => self.router_search(input).await,
             SearchEngine::Grok => {
                 let mut warnings = Vec::new();
@@ -1151,8 +1314,13 @@ impl SearchService {
         let request = self.build_search_request(&input, &[]);
 
         let grok_future = ai.search(&request);
-        let speculative_future =
-            self.fetch_raw_extra_sources(&input.query, speculative_count, &filters, deadline);
+        let speculative_future = self.fetch_raw_extra_sources(
+            &input.query,
+            input.objective.as_deref(),
+            speculative_count,
+            &filters,
+            deadline,
+        );
         let (grok_result, raw) = tokio::join!(grok_future, speculative_future);
 
         let response = match grok_result {
@@ -1252,8 +1420,10 @@ impl SearchService {
     /// - `quick` (default): Brave, then Tavily, then the rest of the chain.
     /// - `deep`: Tavily (advanced depth, provider answer, inline page text),
     ///   then Brave, then the rest of the chain.
-    /// - `verify`: Brave and Tavily in parallel, merged by URL; the rest of
-    ///   the chain only when both fail.
+    /// - `verify`: `LLM_SEARCH_VERIFY_PROVIDERS` (default Brave and Tavily) in
+    ///   parallel, merged by URL; the rest of the chain only when all fail.
+    ///
+    /// `input.providers` replaces the mode's list, and nothing else steps in.
     ///
     /// Every provider tried before the one that served the result is listed
     /// in `fallbacks`, and `notice` asks the caller to disclose it.
@@ -1293,21 +1463,15 @@ impl SearchService {
 
         let active = self.active_sources();
         let find = |name: &str| active.iter().find(|entry| entry.spec.name == name).cloned();
-        let brave = find("brave");
-        let tavily = find("tavily");
-        let rest: Vec<SourceEntry> = active
-            .iter()
-            .filter(|entry| !matches!(entry.spec.name, "brave" | "tavily"))
-            .cloned()
-            .collect();
-        if brave.is_none() && tavily.is_none() && rest.is_empty() {
+        if active.is_empty() && input.providers.is_empty() {
             return Err(GrokSearchError::MissingConfig(
-                "BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY or FIRECRAWL_API_KEY (web_search has no search provider configured)",
+                "BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY, FIRECRAWL_API_KEY or KEENABLE_API_KEY (web_search has no search provider configured)",
             ));
         }
 
         let call = RouterCall {
             query: &query,
+            objective: input.objective.as_deref(),
             max_results,
             filters: &filters,
             mode,
@@ -1316,7 +1480,21 @@ impl SearchService {
             tavily: &input.tavily,
         };
         let mut fallbacks: Vec<SearchFallback> = Vec::new();
+        let mut requested: Vec<SourceEntry> = Vec::new();
+        for name in &input.providers {
+            match self.source_entry(name) {
+                Ok(entry) => requested.push(entry),
+                Err(err) => fallbacks.push(SearchFallback {
+                    provider: name.clone(),
+                    error: err.to_string(),
+                }),
+            }
+        }
+        let mut merged_names: Vec<&'static str> = Vec::new();
         let served = match mode {
+            RouterMode::Quick | RouterMode::Deep if !input.providers.is_empty() => {
+                router_first_hit(&requested, &call, &mut fallbacks).await
+            }
             RouterMode::Quick | RouterMode::Deep => {
                 let names: Vec<&'static str> = active.iter().map(|entry| entry.spec.name).collect();
                 let order: Vec<SourceEntry> = router_mode_order(&names, mode, &self.config)
@@ -1326,21 +1504,35 @@ impl SearchService {
                 router_first_hit(&order, &call, &mut fallbacks).await
             }
             RouterMode::Verify => {
-                let (brave_attempt, tavily_attempt) = tokio::join!(
-                    router_attempt_opt(brave.as_ref(), &call),
-                    router_attempt_opt(tavily.as_ref(), &call),
-                );
+                let listed: Vec<SourceEntry> = if input.providers.is_empty() {
+                    let names = self.config.verify_providers.iter();
+                    names.filter_map(|name| find(name)).collect()
+                } else {
+                    requested
+                };
+                let attempts =
+                    join_all(listed.iter().map(|entry| router_attempt(entry, &call))).await;
                 let mut successes: Vec<(&'static str, DetailedSearch)> = Vec::new();
-                for attempt in [brave_attempt, tavily_attempt].into_iter().flatten() {
+                for (entry, attempt) in listed.iter().zip(attempts) {
                     match attempt {
-                        (name, Ok(found)) => successes.push((name, found)),
-                        (name, Err(error)) => fallbacks.push(SearchFallback {
-                            provider: name.to_string(),
+                        Ok(found) => successes.push((entry.spec.name, found)),
+                        Err(error) => fallbacks.push(SearchFallback {
+                            provider: entry.spec.name.to_string(),
                             error,
                         }),
                     }
                 }
                 if successes.is_empty() {
+                    let rest: Vec<SourceEntry> = active
+                        .iter()
+                        .filter(|entry| {
+                            input.providers.is_empty()
+                                && !listed
+                                    .iter()
+                                    .any(|asked| asked.spec.name == entry.spec.name)
+                        })
+                        .cloned()
+                        .collect();
                     router_first_hit(&rest, &call, &mut fallbacks).await
                 } else {
                     let label = if successes.len() > 1 {
@@ -1353,7 +1545,8 @@ impl SearchService {
                         .filter_map(|(_, found)| found.answer.clone())
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    let mut merged: Vec<Source> = Vec::new();
+                    merged_names = successes.iter().map(|(name, _)| *name).collect();
+                    let mut lists: Vec<Vec<Source>> = Vec::new();
                     let mut tavily_meta = DetailedSearch::default();
                     for (name, found) in successes {
                         if name == "tavily" {
@@ -1361,8 +1554,9 @@ impl SearchService {
                             tavily_meta.usage = found.usage;
                             tavily_meta.images = found.images;
                         }
-                        merged = merge_sources(merged, found.sources);
+                        lists.push(found.sources);
                     }
+                    let mut merged = interleave_sources(lists);
                     merged.truncate(max_results);
                     Some((
                         label,
@@ -1377,18 +1571,14 @@ impl SearchService {
         };
 
         let Some((provider_label, found)) = served else {
-            let detail = fallbacks
-                .iter()
-                .map(|entry| format!("{}: {}", entry.provider, entry.error))
-                .collect::<Vec<_>>()
-                .join("; ");
             return Err(GrokSearchError::Provider(format!(
-                "all search providers failed ({detail})"
+                "all search providers failed ({})",
+                fallback_detail(&fallbacks)
             )));
         };
 
         let served_names: Vec<&str> = if provider_label == "mixed" {
-            vec!["brave", "tavily"]
+            merged_names
         } else {
             vec![provider_label.as_str()]
         };
@@ -1398,6 +1588,11 @@ impl SearchService {
             &input.tavily,
             &router_options_for("tavily", mode, &input.hints, &input.tavily),
         ));
+        if served_names.contains(&"keenable") {
+            warnings.extend(crate::providers::keenable::objective_warning(
+                input.objective.as_deref(),
+            ));
+        }
         let DetailedSearch {
             answer,
             sources,
@@ -1509,6 +1704,7 @@ impl SearchService {
     async fn fetch_raw_extra_sources(
         &self,
         query: &str,
+        objective: Option<&str>,
         count: usize,
         filters: &SearchFilters,
         deadline: tokio::time::Instant,
@@ -1518,6 +1714,10 @@ impl SearchService {
                 "source fan-out disabled (extra_sources and fallback_sources are both 0)",
             )]);
         }
+        let options = SearchOptions {
+            objective: objective.map(str::to_string),
+            ..SearchOptions::default()
+        };
         let mut notes = Vec::new();
         for slot in self.source_slots.iter() {
             match slot {
@@ -1540,7 +1740,9 @@ impl SearchService {
                     // the configured budget by its length.
                     let attempt = tokio::time::timeout_at(
                         deadline,
-                        entry.provider.search_sources(query, count, filters),
+                        entry
+                            .provider
+                            .search_detailed(query, count, filters, &options),
                     )
                     .await;
                     let outcome = match attempt {
@@ -1555,7 +1757,7 @@ impl SearchService {
                         }
                     };
                     match outcome {
-                        Ok(sources) => match usable_or_note(name, sources) {
+                        Ok(found) => match usable_or_note(name, found.sources) {
                             Ok(usable) => {
                                 if !notes.is_empty() {
                                     eprintln!(
@@ -2275,9 +2477,10 @@ impl SearchService {
         Ok(out)
     }
 
-    /// `web_search` with `mode=research`: start (or resume) a Tavily research
-    /// task and wait for the report up to the wait limit; past it, return the
-    /// task id and status so the caller can tell the user and resume.
+    /// `web_search` with `mode=research`: walk `LLM_SEARCH_RESEARCH_PROVIDERS`
+    /// until one completes the report. A task still running at the wait limit
+    /// is not a failure: its id goes back to the caller, who resumes it with
+    /// `research_id`.
     async fn research_search(&self, input: WebSearchInput) -> Result<WebSearchOutput> {
         if input.include_domains.len() > 20 || input.exclude_domains.len() > 20 {
             return Err(GrokSearchError::InvalidParams(
@@ -2289,24 +2492,86 @@ impl SearchService {
                 "web_search.query is required to start research".to_string(),
             ));
         }
-        let provider = self.site_provider()?;
-        let model = input
-            .research
-            .get("model")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("auto");
+        let wait = crate::research::by_model(&input, 300, 900, 900);
         let timing = ResearchTiming {
             initial: std::time::Duration::from_secs(2),
             max: std::time::Duration::from_secs(10),
-            wait: self.config.research_max_wait.unwrap_or(if model == "mini" {
-                std::time::Duration::from_secs(300)
-            } else {
-                std::time::Duration::from_secs(900)
-            }),
+            wait: self
+                .config
+                .research_max_wait
+                .unwrap_or(std::time::Duration::from_secs(wait)),
         };
-        let outcome = run_research(provider.as_ref(), &input, &timing).await?;
+        let started = tokio::time::Instant::now();
+        let (names, resume_id) = match input.research_id.as_deref() {
+            Some(research_id) => {
+                let (name, id) = split_research_id(research_id)?;
+                (vec![name], Some(id))
+            }
+            None => {
+                let names = if input.providers.is_empty() {
+                    &self.config.research_providers
+                } else {
+                    &input.providers
+                };
+                (names.iter().map(String::as_str).collect(), None)
+            }
+        };
 
-        let mut warnings = Vec::new();
+        let mut fallbacks: Vec<SearchFallback> = Vec::new();
+        let mut unconfigured: Vec<&'static str> = Vec::new();
+        let mut last_error = None;
+        let mut served = None;
+        for name in names {
+            let attempt = match self.research_provider(name) {
+                Ok((display, provider)) => run_research(
+                    provider.as_ref(),
+                    name,
+                    display,
+                    &input,
+                    resume_id,
+                    &timing,
+                    started,
+                )
+                .await
+                .map(|outcome| (name, display, provider.used_inputs(&input), outcome)),
+                Err(GrokSearchError::MissingConfig(key)) if input.providers.is_empty() => {
+                    unconfigured.push(key);
+                    continue;
+                }
+                Err(err) => Err(err),
+            };
+            match attempt {
+                Ok(found) => {
+                    served = Some(found);
+                    break;
+                }
+                Err(err) => {
+                    fallbacks.push(SearchFallback {
+                        provider: name.to_string(),
+                        error: crate::model::source::truncate_with_marker(
+                            &err.to_string(),
+                            FALLBACK_ERROR_CHARS,
+                        ),
+                    });
+                    last_error = Some(err);
+                }
+            }
+        }
+        let Some((name, display, used, outcome)) = served else {
+            return Err(match (last_error, unconfigured.as_slice()) {
+                (Some(err), _) if fallbacks.len() == 1 => err,
+                (Some(_), _) => GrokSearchError::Provider(format!(
+                    "all research providers failed ({})",
+                    fallback_detail(&fallbacks)
+                )),
+                (None, [key]) => GrokSearchError::MissingConfig(key),
+                (None, keys) => GrokSearchError::Provider(format!(
+                    "no research provider is configured (set one of: {})",
+                    keys.join(", ")
+                )),
+            });
+        };
+
         let mut ignored: Vec<String> = input
             .hints
             .names()
@@ -2323,74 +2588,143 @@ impl SearchService {
         if input.max_results.is_some() {
             ignored.push("max_results".to_string());
         }
+        ignored.extend(
+            ["output_schema", "citation_format", "output_length"]
+                .into_iter()
+                .filter(|field| input.research.contains_key(*field))
+                .map(str::to_string),
+        );
+        if !input.include_domains.is_empty() {
+            ignored.push("include_domains".to_string());
+        }
+        if !input.exclude_domains.is_empty() {
+            ignored.push("exclude_domains".to_string());
+        }
+        ignored.retain(|field| !used.contains(&field.as_str()));
+        let mut warnings = Vec::new();
         if !ignored.is_empty() {
             warnings.push(format!("ignored in research mode: {}", ignored.join(", ")));
         }
 
         let mut uuid_buf = [0u8; uuid::fmt::Simple::LENGTH];
         let session_id = Uuid::new_v4().simple().encode_lower(&mut uuid_buf)[..12].to_string();
+        let elapsed = started.elapsed().as_secs();
+        let notice = fallback_notice(&fallbacks);
+        let base = WebSearchOutput {
+            session_id: session_id.clone(),
+            search_provider: name.to_string(),
+            engine: self.config.search_engine.as_str().to_string(),
+            mode: Some("research".to_string()),
+            fallback_used: !fallbacks.is_empty(),
+            fallback_reason: fallbacks.first().map(fallback_reason_id),
+            elapsed_seconds: Some(elapsed),
+            fallbacks,
+            ..WebSearchOutput::default()
+        };
         match outcome {
-            ResearchOutcome::Completed {
-                id,
-                content,
-                sources,
-                elapsed,
-            } => {
-                let sources_arc = Arc::new(sources);
+            ResearchOutcome::Completed { id, report } => {
+                if let Some(note) = report.note {
+                    warnings.push(format!(
+                        "{name} stopped early ({note}); the report may be incomplete"
+                    ));
+                }
+                let sources_arc = Arc::new(report.sources);
                 self.cache
                     .lock()
                     .await
                     .set(self.tenant_cache_key(&session_id), sources_arc.clone());
                 let mut out_sources = (*sources_arc).clone();
                 let truncated = apply_response_budget(
-                    content.chars().count(),
+                    report.content.chars().count(),
                     &mut out_sources,
                     self.config.response_max_chars,
                     &session_id,
                 );
                 let source_log = build_source_log(&out_sources, Some(&input.query));
                 Ok(WebSearchOutput {
-                    session_id,
-                    content,
+                    content: report.content,
                     sources_count: sources_arc.len(),
                     sources: out_sources,
-                    search_provider: "tavily".to_string(),
                     truncated,
-                    engine: self.config.search_engine.as_str().to_string(),
-                    mode: Some("research".to_string()),
+                    notice,
                     source_log,
                     warnings,
-                    request_id: Some(id.clone()),
-                    research_id: Some(id),
+                    request_id: id.clone(),
+                    research_id: id,
                     status: Some("completed".to_string()),
-                    elapsed_seconds: Some(elapsed),
-                    ..WebSearchOutput::default()
+                    ..base
                 })
             }
-            ResearchOutcome::Pending {
-                id,
-                status,
-                elapsed,
-            } => {
-                let notice = format!(
-                    "Tavily research {id} is still running (status: {status}, waited {elapsed}s). Tell the user it is still in progress, then call web_search again with mode=\"research\" and research_id=\"{id}\" to keep waiting."
+            ResearchOutcome::Unknown(err) => Err(err),
+            ResearchOutcome::Pending { id, status } => {
+                let pending = format!(
+                    "{display} research {id} is still running (status: {status}, waited {elapsed}s). Tell the user it is still in progress, then call web_search again with mode=\"research\" and research_id=\"{id}\" to keep waiting."
                 );
                 Ok(WebSearchOutput {
-                    session_id,
-                    content: notice.clone(),
-                    search_provider: "tavily".to_string(),
-                    engine: self.config.search_engine.as_str().to_string(),
-                    mode: Some("research".to_string()),
-                    notice: Some(notice),
+                    content: pending.clone(),
+                    notice: Some(match notice {
+                        Some(fallback) => format!("{fallback} {pending}"),
+                        None => pending,
+                    }),
                     warnings,
                     request_id: Some(id.clone()),
                     research_id: Some(id),
                     status: Some(status),
-                    elapsed_seconds: Some(elapsed),
-                    ..WebSearchOutput::default()
+                    ..base
                 })
             }
         }
+    }
+
+    /// The research provider called `name` with its display name.
+    /// `MissingConfig` means its key is absent or the provider is disabled.
+    fn research_provider(&self, name: &str) -> Result<(&'static str, Arc<dyn ResearchProvider>)> {
+        if name == "grok" {
+            let ai = self
+                .ai
+                .clone()
+                .ok_or(GrokSearchError::MissingConfig("GROK_SEARCH_API_KEY"))?;
+            let provider = ai.into_research().ok_or_else(|| {
+                GrokSearchError::InvalidParams(
+                    "grok research needs GROK_SEARCH_PROTOCOL=responses".to_string(),
+                )
+            })?;
+            return Ok(("Grok", provider));
+        }
+        let unknown = || {
+            GrokSearchError::InvalidParams(format!(
+                "\"{name}\" has no research API (valid: {})",
+                research_provider_names().join(", ")
+            ))
+        };
+        if !research_provider_names().contains(&name) {
+            return Err(unknown());
+        }
+        let SourceEntry { spec, provider } = self.source_entry(name)?;
+        Ok((spec.display, provider.into_research().ok_or_else(unknown)?))
+    }
+
+    /// The source provider called `name`, also when the configured chain
+    /// leaves it out. `MissingConfig` means its key is absent or the provider
+    /// is disabled.
+    fn source_entry(&self, name: &str) -> Result<SourceEntry> {
+        if let Some(entry) = self
+            .active_sources()
+            .into_iter()
+            .find(|entry| entry.spec.name == name)
+        {
+            return Ok(entry);
+        }
+        let spec = CANONICAL_SOURCE_ORDER
+            .iter()
+            .copied()
+            .find(|spec| spec.name == name)
+            .ok_or_else(|| {
+                GrokSearchError::InvalidParams(format!("unknown source provider \"{name}\""))
+            })?;
+        let provider = instantiate_source(spec, &self.config, &self.http_client)
+            .ok_or(GrokSearchError::MissingConfig(spec.key_var))?;
+        Ok(SourceEntry { spec, provider })
     }
 
     /// The provider that serves `web_map` / `web_crawl`: a map-capable slot
@@ -2433,19 +2767,20 @@ impl SearchService {
     }
 
     /// [`doctor`](Self::doctor) limited to one provider (`brave`, `tavily`,
-    /// `exa`, `tinyfish`, `firecrawl`, `grok`) or `all`. Providers outside the
+    /// `exa`, `tinyfish`, `firecrawl`, `keenable`, `grok`) or `all`. Providers outside the
     /// scope are reported with status `not_checked` and make no request.
     pub async fn doctor_scoped(&self, scope: Option<&str>) -> Result<serde_json::Value> {
         use crate::config::Transport;
         let scope = scope.map(|s| s.trim().to_ascii_lowercase());
         let scope = match scope.as_deref() {
             None | Some("") | Some("all") => None,
-            Some(name @ ("brave" | "tavily" | "exa" | "tinyfish" | "firecrawl" | "grok")) => {
-                Some(name.to_string())
-            }
+            Some(
+                name @ ("brave" | "tavily" | "exa" | "tinyfish" | "firecrawl" | "keenable"
+                | "grok"),
+            ) => Some(name.to_string()),
             Some(other) => {
                 return Err(GrokSearchError::InvalidParams(format!(
-                    "doctor.provider must be one of all, brave, tavily, exa, tinyfish, firecrawl, grok; got \"{other}\""
+                    "doctor.provider must be one of all, brave, tavily, exa, tinyfish, firecrawl, keenable, grok; got \"{other}\""
                 )))
             }
         };
@@ -2456,7 +2791,14 @@ impl SearchService {
             Probe::not_checked()
         };
         let mut chain_probes = std::collections::HashMap::new();
-        for name in ["brave", "tavily", "exa", "tinyfish", "firecrawl"] {
+        for name in [
+            "brave",
+            "tavily",
+            "exa",
+            "tinyfish",
+            "firecrawl",
+            "keenable",
+        ] {
             let probe = if in_scope(name) {
                 self.probe_chain_source(name).await
             } else {
@@ -2469,6 +2811,7 @@ impl SearchService {
         let exa_probe = chain_probes.remove("exa").expect("probed");
         let tinyfish_probe = chain_probes.remove("tinyfish").expect("probed");
         let firecrawl_probe = chain_probes.remove("firecrawl").expect("probed");
+        let keenable_probe = chain_probes.remove("keenable").expect("probed");
         let source_chain: Vec<&str> = self
             .source_slots
             .iter()
@@ -2536,6 +2879,7 @@ impl SearchService {
             "tinyfish": {
                 "search_api_url": self.config.tinyfish_search_api_url,
                 "fetch_api_url": self.config.tinyfish_fetch_api_url,
+                "research_api_url": self.config.tinyfish_research_api_url,
                 "enabled": self.config.tinyfish_enabled,
                 "reachable": tinyfish_probe.ok,
                 "status": tinyfish_probe.status(),
@@ -2547,6 +2891,13 @@ impl SearchService {
                 "reachable": firecrawl_probe.ok,
                 "status": firecrawl_probe.status(),
                 "detail": firecrawl_probe.detail,
+            },
+            "keenable": {
+                "api_url": self.config.keenable_api_url,
+                "enabled": self.config.keenable_enabled,
+                "reachable": keenable_probe.ok,
+                "status": keenable_probe.status(),
+                "detail": keenable_probe.detail,
             },
             "source_chain": source_chain,
             // Whether the config file was read at all, and why not when it was
@@ -2580,24 +2931,30 @@ impl SearchService {
         let active = self.active_sources();
         let active_names: Vec<&'static str> = active.iter().map(|e| e.spec.name).collect();
         let has = |name: &str| active_names.contains(&name);
+        let verify = &self.config.verify_providers;
+        let parallel: Vec<&String> = verify.iter().filter(|name| has(name)).collect();
         let rest: Vec<&'static str> = active_names
             .iter()
             .copied()
-            .filter(|name| !matches!(*name, "brave" | "tavily"))
+            .filter(|name| !verify.iter().any(|listed| listed == name))
             .collect();
-        let parallel: Vec<&'static str> = ["brave", "tavily"]
-            .into_iter()
-            .filter(|name| has(name))
+        let research: Vec<&String> = self
+            .config
+            .research_providers
+            .iter()
+            .filter(|name| self.research_provider(name).is_ok())
             .collect();
         let web_search = match self.config.search_engine {
             SearchEngine::Brave => serde_json::json!({
                 "quick": router_mode_order(&active_names, RouterMode::Quick, &self.config),
                 "deep": router_mode_order(&active_names, RouterMode::Deep, &self.config),
                 "verify": { "parallel": parallel, "then": rest },
+                "research": research,
             }),
             SearchEngine::Grok => serde_json::json!({
                 "answer": "grok",
                 "enrichment_and_fallback": active_names,
+                "research": research,
             }),
         };
         let web_map = if instantiate_source(&TAVILY_SPEC, &self.config, &self.http_client).is_some()
@@ -2622,6 +2979,7 @@ impl SearchService {
                 "exa": provider(&EXA_SPEC),
                 "tinyfish": provider(&TINYFISH_SPEC),
                 "firecrawl": provider(&FIRECRAWL_SPEC),
+                "keenable": provider(&KEENABLE_SPEC),
                 "grok": {
                     "configured": self.ai.is_some(),
                     "transport": match self.config.transport {
@@ -2928,7 +3286,7 @@ fn fallback_remediation(notes: &[SourceNote]) -> String {
         // before asking for a remediation. Raising the budget would not
         // instantiate a switched-off provider, so it is not offered here.
         parts.push(
-            "A source provider is switched off; enable it (TAVILY_ENABLED / EXA_ENABLED / TINYFISH_ENABLED / FIRECRAWL_ENABLED).",
+            "A source provider is switched off; enable it (TAVILY_ENABLED / EXA_ENABLED / TINYFISH_ENABLED / FIRECRAWL_ENABLED / KEENABLE_ENABLED).",
         );
     }
     if has(NoteKind::Broken) {
@@ -3051,6 +3409,8 @@ mod chain_tests {
             ("EXA_API_KEY", "e"),
             ("TINYFISH_API_KEY", "f"),
             ("FIRECRAWL_API_KEY", "c"),
+            ("BRAVE_API_KEY", "b"),
+            ("KEENABLE_API_KEY", "k"),
         ]);
         let slots = build_source_slots(&config, &http()).expect("slots");
         assert_eq!(
@@ -3059,7 +3419,9 @@ mod chain_tests {
                 "active:tavily",
                 "active:exa",
                 "active:tinyfish",
-                "active:firecrawl"
+                "active:firecrawl",
+                "active:brave",
+                "active:keenable"
             ]
         );
     }
@@ -3526,6 +3888,7 @@ fn router_options_for(
 /// Everything one router-mode search needs, shared by every attempt.
 struct RouterCall<'a> {
     query: &'a str,
+    objective: Option<&'a str>,
     max_results: usize,
     filters: &'a SearchFilters,
     mode: RouterMode,
@@ -3546,7 +3909,8 @@ async fn router_attempt(
             "skipped (request carries domain/recency filters, which {name} cannot honor)"
         ));
     }
-    let options = router_options_for(name, call.mode, call.hints, call.tavily);
+    let mut options = router_options_for(name, call.mode, call.hints, call.tavily);
+    options.objective = call.objective.map(str::to_string);
     let attempt = tokio::time::timeout_at(
         call.deadline,
         entry
@@ -3570,16 +3934,6 @@ async fn router_attempt(
             }
         }
     }
-}
-
-/// [`router_attempt`] for an optional provider, tagged with its name; `None`
-/// when the provider is not configured.
-async fn router_attempt_opt(
-    entry: Option<&SourceEntry>,
-    call: &RouterCall<'_>,
-) -> Option<(&'static str, std::result::Result<DetailedSearch, String>)> {
-    let entry = entry?;
-    Some((entry.spec.name, router_attempt(entry, call).await))
 }
 
 /// Try `order` in sequence; the first provider with a usable result serves.
@@ -3668,14 +4022,18 @@ fn fallback_notice(fallbacks: &[SearchFallback]) -> Option<String> {
     if fallbacks.is_empty() {
         return None;
     }
-    let detail = fallbacks
+    Some(format!(
+        "Search provider fallback used: {}. Disclose this if the answer relies on fallback results.",
+        fallback_detail(fallbacks)
+    ))
+}
+
+fn fallback_detail(fallbacks: &[SearchFallback]) -> String {
+    fallbacks
         .iter()
         .map(|entry| format!("{}: {}", entry.provider, entry.error))
         .collect::<Vec<_>>()
-        .join("; ");
-    Some(format!(
-        "Search provider fallback used: {detail}. Disclose this if the answer relies on fallback results."
-    ))
+        .join("; ")
 }
 
 /// Stable `fallback_reason` identifier for the first provider that did not
@@ -3993,171 +4351,6 @@ fn render_crawl_markdown(
     (text, starts)
 }
 
-/// Research polling schedule: start at `initial`, grow ×1.5 up to `max`,
-/// stop waiting after `wait` (the official tavily-mcp values are 2 s, 10 s,
-/// and 5 / 15 minutes).
-struct ResearchTiming {
-    initial: std::time::Duration,
-    max: std::time::Duration,
-    wait: std::time::Duration,
-}
-
-enum ResearchOutcome {
-    Completed {
-        id: String,
-        content: String,
-        sources: Vec<Source>,
-        elapsed: u64,
-    },
-    Pending {
-        id: String,
-        status: String,
-        elapsed: u64,
-    },
-}
-
-/// Body for `POST /research`.
-fn research_body(input: &WebSearchInput) -> serde_json::Value {
-    let mut body = serde_json::json!({ "input": input.query.trim() });
-    let object = body.as_object_mut().expect("literal object");
-    for (key, value) in &input.research {
-        object.insert(key.clone(), value.clone());
-    }
-    if !input.include_domains.is_empty() {
-        object.insert(
-            "include_domains".into(),
-            serde_json::json!(input.include_domains),
-        );
-    }
-    if !input.exclude_domains.is_empty() {
-        object.insert(
-            "exclude_domains".into(),
-            serde_json::json!(input.exclude_domains),
-        );
-    }
-    body
-}
-
-/// Start (or resume) a research task and poll it per `timing`.
-async fn run_research(
-    provider: &dyn SourceProvider,
-    input: &WebSearchInput,
-    timing: &ResearchTiming,
-) -> Result<ResearchOutcome> {
-    let no_endpoint = || {
-        GrokSearchError::Provider("the configured provider has no research endpoint".to_string())
-    };
-    let started = tokio::time::Instant::now();
-    let mut interval = timing.initial;
-    let id = match input.research_id.as_deref().map(str::trim) {
-        Some(id) => {
-            if id.is_empty()
-                || !id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                return Err(GrokSearchError::InvalidParams(format!(
-                    "research_id \"{id}\" is not a Tavily request id"
-                )));
-            }
-            id.to_string()
-        }
-        None => {
-            let raw = provider
-                .research_start(&research_body(input))
-                .await
-                .ok_or_else(no_endpoint)??;
-            let id = raw
-                .get("request_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    GrokSearchError::Provider("Tavily research returned no request_id".to_string())
-                })?
-                .to_string();
-            // A fresh task is never done at once; wait before the first poll.
-            tokio::time::sleep(interval.min(timing.wait)).await;
-            id
-        }
-    };
-    loop {
-        // Once the task exists, a failed poll must not lose its id: the
-        // task keeps running (and is paid for) on Tavily's side.
-        let raw = match provider.research_get(&id).await.ok_or_else(no_endpoint)? {
-            Ok(raw) => raw,
-            Err(err @ GrokSearchError::InvalidParams(_)) => return Err(err),
-            Err(err) => {
-                return Err(GrokSearchError::Provider(format!(
-                    "{err}; research {id} may still be running: call web_search with mode=\"research\" and research_id=\"{id}\" to resume"
-                )))
-            }
-        };
-        let status = raw
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("pending")
-            .to_string();
-        let elapsed = started.elapsed();
-        match status.as_str() {
-            "completed" => {
-                let content = match raw.get("content") {
-                    Some(serde_json::Value::String(text)) => text.clone(),
-                    Some(other) if !other.is_null() => {
-                        serde_json::to_string_pretty(other).unwrap_or_default()
-                    }
-                    _ => String::new(),
-                };
-                let sources = raw
-                    .get("sources")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| {
-                        let url = item.get("url").and_then(serde_json::Value::as_str)?;
-                        let mut source = Source::new(url, "tavily");
-                        if let Some(title) = item.get("title").and_then(serde_json::Value::as_str) {
-                            source = source.with_title(title);
-                        }
-                        source.favicon = item
-                            .get("favicon")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string);
-                        Some(source)
-                    })
-                    .collect();
-                return Ok(ResearchOutcome::Completed {
-                    id,
-                    content,
-                    sources,
-                    elapsed: elapsed.as_secs(),
-                });
-            }
-            "failed" => {
-                let reason = raw
-                    .get("error")
-                    .or_else(|| raw.get("detail"))
-                    .map(|value| match value {
-                        serde_json::Value::String(text) => text.clone(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_else(|| "no reason given".to_string());
-                return Err(GrokSearchError::Provider(format!(
-                    "Tavily research {id} failed: {reason}"
-                )));
-            }
-            _ => {}
-        }
-        if elapsed + interval > timing.wait {
-            return Ok(ResearchOutcome::Pending {
-                id,
-                status,
-                elapsed: elapsed.as_secs(),
-            });
-        }
-        tokio::time::sleep(interval).await;
-        interval = interval.mul_f64(1.5).min(timing.max);
-    }
-}
-
 /// Outcome of the specialist stage for one URL.
 enum SpecialistStage {
     /// A specialist rendered the page.
@@ -4258,7 +4451,7 @@ fn source_type_label(kind: &crate::sources::SourceType) -> Option<String> {
 /// The keys that make a generic fetch possible at all. Named from one place so
 /// the `web_fetch` error and the inline-enrichment note cannot drift apart.
 const SOURCE_PROVIDER_KEYS: &str =
-    "TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY or FIRECRAWL_API_KEY";
+    "TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY, FIRECRAWL_API_KEY or KEENABLE_API_KEY";
 
 /// Why an ordinary URL could not be enriched.
 ///
@@ -5238,6 +5431,7 @@ mod enrich_tests {
             "EXA_API_KEY",
             "TINYFISH_API_KEY",
             "FIRECRAWL_API_KEY",
+            "KEENABLE_API_KEY",
         ] {
             assert!(
                 fetch_error.contains(key),
@@ -5395,7 +5589,7 @@ mod enrich_tests {
             matches!(
                 err,
                 GrokSearchError::MissingConfig(
-                    "TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY or FIRECRAWL_API_KEY"
+                    "TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY, FIRECRAWL_API_KEY or KEENABLE_API_KEY"
                 )
             ),
             "expected MissingConfig, got: {err:?}"
@@ -5886,6 +6080,7 @@ mod request_scope_tests {
 #[cfg(test)]
 mod router_tests {
     use super::*;
+    use crate::research::{ResearchReport, ResearchStart, ResearchState};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
 
@@ -6044,23 +6239,67 @@ mod router_tests {
         }
     }
 
-    /// A research provider that reports `pending` for the first `pending`
-    /// polls and then the scripted final status.
+    /// A research provider that reports a running task for the first `pending`
+    /// polls and then ends as `end` says.
     struct Researcher {
         pending: usize,
-        final_status: &'static str,
+        end: ResearchEnd,
         polls: AtomicUsize,
-        starts: StdMutex<Vec<serde_json::Value>>,
+        starts: AtomicUsize,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ResearchEnd {
+        Report,
+        Failed,
+        PollError,
     }
 
     impl Researcher {
-        fn new(pending: usize, final_status: &'static str) -> Arc<Self> {
+        fn new(pending: usize, end: ResearchEnd) -> Arc<Self> {
             Arc::new(Self {
                 pending,
-                final_status,
+                end,
                 polls: AtomicUsize::new(0),
-                starts: StdMutex::new(Vec::new()),
+                starts: AtomicUsize::new(0),
             })
+        }
+    }
+
+    #[async_trait]
+    impl ResearchProvider for Researcher {
+        fn used_inputs(&self, _input: &WebSearchInput) -> Vec<&'static str> {
+            vec!["output_schema"]
+        }
+
+        async fn start_research(
+            &self,
+            _input: &WebSearchInput,
+            _wait: std::time::Duration,
+        ) -> Result<ResearchStart> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(ResearchStart::Queued("res-1".to_string()))
+        }
+
+        async fn poll_research(&self, _id: &str) -> Result<ResearchState> {
+            if self.polls.fetch_add(1, Ordering::SeqCst) < self.pending {
+                return Ok(ResearchState::Running("in_progress".to_string()));
+            }
+            match self.end {
+                ResearchEnd::Report => {
+                    let mut source = Source::new("https://src.example/", "tavily");
+                    source.favicon = Some("https://src.example/f.ico".to_string());
+                    Ok(ResearchState::Completed(ResearchReport {
+                        content: "Report body [1]".to_string(),
+                        sources: vec![source],
+                        note: None,
+                    }))
+                }
+                ResearchEnd::Failed => Ok(ResearchState::Failed("quota".to_string())),
+                ResearchEnd::PollError => Err(GrokSearchError::Provider(
+                    "Tavily returned HTTP 502".to_string(),
+                )),
+            }
         }
     }
 
@@ -6083,188 +6322,385 @@ mod router_tests {
             Ok(Vec::new())
         }
 
-        async fn research_start(
-            &self,
-            body: &serde_json::Value,
-        ) -> Option<Result<serde_json::Value>> {
-            self.starts.lock().unwrap().push(body.clone());
-            Some(Ok(
-                serde_json::json!({ "request_id": "res-1", "status": "pending" }),
-            ))
-        }
-
-        async fn research_get(&self, id: &str) -> Option<Result<serde_json::Value>> {
-            let poll = self.polls.fetch_add(1, Ordering::SeqCst);
-            if poll < self.pending {
-                return Some(Ok(
-                    serde_json::json!({ "request_id": id, "status": "in_progress" }),
-                ));
-            }
-            Some(Ok(match self.final_status {
-                "completed" => serde_json::json!({
-                    "request_id": id,
-                    "status": "completed",
-                    "content": "Report body [1]",
-                    "sources": [ { "title": "Src", "url": "https://src.example/", "favicon": "https://src.example/f.ico" } ]
-                }),
-                other => serde_json::json!({ "request_id": id, "status": other, "error": "quota" }),
-            }))
+        fn into_research(self: Arc<Self>) -> Option<Arc<dyn ResearchProvider>> {
+            Some(self)
         }
     }
 
-    fn fast_timing(wait_ms: u64) -> ResearchTiming {
-        ResearchTiming {
+    async fn research_with(
+        provider: &Researcher,
+        resume_id: Option<&str>,
+        wait_ms: u64,
+    ) -> Result<ResearchOutcome> {
+        let timing = ResearchTiming {
             initial: std::time::Duration::from_millis(1),
             max: std::time::Duration::from_millis(2),
             wait: std::time::Duration::from_millis(wait_ms),
-        }
+        };
+        run_research(
+            provider,
+            "exa",
+            "Exa",
+            &input(Some("research")),
+            resume_id,
+            &timing,
+            tokio::time::Instant::now(),
+        )
+        .await
     }
 
     #[tokio::test]
-    async fn research_polls_until_completed_and_sends_the_task_body() {
-        let provider = Researcher::new(2, "completed");
-        let mut research = serde_json::Map::new();
-        research.insert("model".into(), serde_json::json!("mini"));
-        let input = WebSearchInput {
-            query: "Compare A and B on price and support".to_string(),
-            mode: Some("research".to_string()),
-            research,
-            include_domains: vec!["sec.gov".to_string()],
-            ..Default::default()
-        };
-        let outcome = run_research(provider.as_ref(), &input, &fast_timing(5_000))
-            .await
-            .expect("research");
-        let ResearchOutcome::Completed {
-            id,
-            content,
-            sources,
-            ..
-        } = outcome
-        else {
+    async fn research_polls_until_completed() {
+        let provider = Researcher::new(2, ResearchEnd::Report);
+        let outcome = research_with(&provider, None, 5_000).await.expect("run");
+        let ResearchOutcome::Completed { id, report } = outcome else {
             panic!("expected completion");
         };
-        assert_eq!(id, "res-1");
-        assert_eq!(content, "Report body [1]");
-        assert_eq!(sources[0].url, "https://src.example/");
+        assert_eq!(id.as_deref(), Some("exa:res-1"));
+        assert_eq!(report.content, "Report body [1]");
         assert_eq!(provider.polls.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            provider.starts.lock().unwrap()[0],
-            serde_json::json!({
-                "input": "Compare A and B on price and support",
-                "model": "mini",
-                "include_domains": ["sec.gov"]
-            })
-        );
     }
 
     #[tokio::test]
     async fn research_reports_pending_past_the_wait_limit_and_resumes_by_id() {
-        let provider = Researcher::new(usize::MAX, "completed");
-        let input = WebSearchInput {
-            query: "topic".to_string(),
-            ..Default::default()
-        };
-        let outcome = run_research(provider.as_ref(), &input, &fast_timing(0))
-            .await
-            .expect("research");
+        let provider = Researcher::new(usize::MAX, ResearchEnd::Report);
+        let outcome = research_with(&provider, None, 0).await.expect("run");
         assert!(
-            matches!(outcome, ResearchOutcome::Pending { ref id, ref status, .. } if id == "res-1" && status == "in_progress")
+            matches!(outcome, ResearchOutcome::Pending { ref id, ref status } if id == "exa:res-1" && status == "in_progress")
         );
 
         // Resume: no new task is started.
-        let resumed = Researcher::new(0, "completed");
-        let input = WebSearchInput {
-            research_id: Some("res-1".to_string()),
-            ..Default::default()
-        };
-        let outcome = run_research(resumed.as_ref(), &input, &fast_timing(5_000))
+        let resumed = Researcher::new(0, ResearchEnd::Report);
+        let outcome = research_with(&resumed, Some("res-1"), 5_000)
             .await
             .expect("resume");
         assert!(matches!(outcome, ResearchOutcome::Completed { .. }));
-        assert!(resumed.starts.lock().unwrap().is_empty());
-
-        let bad = WebSearchInput {
-            research_id: Some("../etc".to_string()),
-            ..Default::default()
-        };
-        assert!(run_research(resumed.as_ref(), &bad, &fast_timing(10))
-            .await
-            .is_err());
-    }
-
-    /// Polls fail with a transient upstream error after the task was queued.
-    struct FlakyResearcher;
-
-    #[async_trait]
-    impl SourceProvider for FlakyResearcher {
-        async fn search_sources(
-            &self,
-            _query: &str,
-            _max_results: usize,
-            _filters: &SearchFilters,
-        ) -> Result<Vec<Source>> {
-            Ok(Vec::new())
-        }
-
-        async fn fetch(&self, url: &str) -> Result<FetchedPage> {
-            Err(GrokSearchError::Provider(format!("no fetch for {url}")))
-        }
-
-        async fn map(&self, _url: &str, _max_results: usize) -> Result<Vec<Source>> {
-            Ok(Vec::new())
-        }
-
-        async fn research_start(
-            &self,
-            _body: &serde_json::Value,
-        ) -> Option<Result<serde_json::Value>> {
-            Some(Ok(
-                serde_json::json!({ "request_id": "res-7", "status": "pending" }),
-            ))
-        }
-
-        async fn research_get(&self, _id: &str) -> Option<Result<serde_json::Value>> {
-            Some(Err(GrokSearchError::Provider(
-                "Tavily returned HTTP 502".to_string(),
-            )))
-        }
-    }
-
-    #[tokio::test]
-    async fn research_poll_error_keeps_the_task_id() {
-        let input = WebSearchInput {
-            query: "topic".to_string(),
-            ..Default::default()
-        };
-        let err = run_research(&FlakyResearcher, &input, &fast_timing(5_000))
-            .await
-            .err()
-            .expect("poll error");
-        let message = err.to_string();
-        assert!(
-            message.contains("HTTP 502") && message.contains("research_id=\"res-7\""),
-            "{message}"
-        );
+        assert_eq!(resumed.starts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn research_failure_is_a_provider_error() {
-        let provider = Researcher::new(0, "failed");
-        let input = WebSearchInput {
-            query: "topic".to_string(),
-            ..Default::default()
-        };
-        let err = run_research(provider.as_ref(), &input, &fast_timing(5_000))
+        let provider = Researcher::new(0, ResearchEnd::Failed);
+        let err = research_with(&provider, None, 5_000)
             .await
-            .err()
-            .expect("failure");
+            .expect_err("failure");
         assert!(err.to_string().contains("res-1 failed: quota"), "{err}");
+    }
+
+    fn research_service(
+        order: &str,
+        slots: Vec<(&'static ProviderSpec, Arc<dyn SourceProvider>)>,
+        wait_ms: u64,
+    ) -> SearchService {
+        let mut svc = router_service_with(&[("LLM_SEARCH_RESEARCH_PROVIDERS", order)], slots);
+        svc.config.research_max_wait = Some(std::time::Duration::from_millis(wait_ms));
+        svc
+    }
+
+    #[tokio::test]
+    async fn research_moves_on_after_a_failure_and_lists_every_reason() {
+        let exa = Researcher::new(0, ResearchEnd::Failed);
+        let tavily = Researcher::new(0, ResearchEnd::Report);
+        let svc = research_service(
+            "exa,tavily",
+            vec![(&TAVILY_SPEC, tavily.clone()), (&EXA_SPEC, exa.clone())],
+            5_000,
+        );
+        let out = svc.web_search(input(Some("research"))).await.expect("run");
+        assert_eq!(out.search_provider, "tavily");
+        assert_eq!(out.research_id.as_deref(), Some("res-1"));
+        assert!(out.fallback_used);
+        assert_eq!(out.fallbacks[0].provider, "exa");
+        let notice = out.notice.expect("notice");
+        assert!(notice.contains("quota"), "{notice}");
+
+        let svc = research_service(
+            "exa,tavily",
+            vec![
+                (&TAVILY_SPEC, Researcher::new(0, ResearchEnd::Failed)),
+                (&EXA_SPEC, exa),
+            ],
+            5_000,
+        );
+        let err = svc
+            .web_search(input(Some("research")))
+            .await
+            .expect_err("both failed")
+            .to_string();
+        assert!(
+            err.contains("exa: ") && err.contains("tavily: ") && err.contains("quota"),
+            "{err}"
+        );
+    }
+
+    /// Neither a task that is still running nor one whose status could not be
+    /// read may start a second, separately billed task.
+    #[tokio::test]
+    async fn research_does_not_move_on_while_a_task_may_be_running() {
+        let tavily = Researcher::new(0, ResearchEnd::Report);
+        let service = |exa: Arc<Researcher>| {
+            research_service(
+                "exa,tavily",
+                vec![(&TAVILY_SPEC, tavily.clone()), (&EXA_SPEC, exa)],
+                0,
+            )
+        };
+        let out = service(Researcher::new(usize::MAX, ResearchEnd::Report))
+            .web_search(input(Some("research")))
+            .await
+            .expect("pending");
+        assert_eq!(out.search_provider, "exa");
+        assert_eq!(out.research_id.as_deref(), Some("exa:res-1"));
+
+        let err = service(Researcher::new(0, ResearchEnd::PollError))
+            .web_search(input(Some("research")))
+            .await
+            .expect_err("poll error")
+            .to_string();
+        assert!(
+            err.contains("HTTP 502") && err.contains("research_id=\"exa:res-1\""),
+            "{err}"
+        );
+        assert_eq!(tavily.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn research_id_resumes_with_its_own_provider() {
+        let exa = Researcher::new(0, ResearchEnd::Report);
+        let tavily = Researcher::new(0, ResearchEnd::Report);
+        let svc = research_service(
+            "tavily",
+            vec![
+                (&TAVILY_SPEC, tavily.clone()),
+                (&EXA_SPEC, exa.clone()),
+                (&KEENABLE_SPEC, Scripted::ok("keenable", vec![])),
+            ],
+            5_000,
+        );
+        let resume = |id: &str| WebSearchInput {
+            query: String::new(),
+            research_id: Some(id.to_string()),
+            ..input(Some("research"))
+        };
+        let out = svc.web_search(resume("exa:res-1")).await.expect("exa");
+        assert_eq!(out.search_provider, "exa");
+        let out = svc.web_search(resume("res-1")).await.expect("tavily");
+        assert_eq!(out.search_provider, "tavily");
+        assert_eq!(exa.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(tavily.starts.load(Ordering::SeqCst), 0);
+
+        for bad in ["../etc", "keenable:res-1", "nope:res-1"] {
+            assert!(svc.web_search(resume(bad)).await.is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn research_skips_providers_without_a_key() {
+        let svc = research_service(
+            "exa,grok,tavily",
+            vec![(&TAVILY_SPEC, Researcher::new(0, ResearchEnd::Report))],
+            5_000,
+        );
+        let out = svc.web_search(input(Some("research"))).await.expect("run");
+        assert_eq!(out.search_provider, "tavily");
+        assert!(!out.fallback_used);
+
+        let svc = research_service("exa,grok", vec![], 5_000);
+        let err = svc
+            .web_search(input(Some("research")))
+            .await
+            .expect_err("no keys")
+            .to_string();
+        assert!(
+            err.contains("EXA_API_KEY") && err.contains("GROK_SEARCH_API_KEY"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn research_warns_only_about_inputs_the_provider_does_not_use() {
+        let svc = research_service(
+            "exa",
+            vec![(&EXA_SPEC, Researcher::new(0, ResearchEnd::Report))],
+            5_000,
+        );
+        let mut request = input(Some("research"));
+        request.include_domains = vec!["sec.gov".to_string()];
+        for field in ["model", "output_schema", "citation_format"] {
+            request.research.insert(field.into(), serde_json::json!({}));
+        }
+        let out = svc.web_search(request).await.expect("run");
+        assert_eq!(
+            out.warnings,
+            ["ignored in research mode: citation_format, include_domains"]
+        );
+    }
+
+    fn asking(mode: &str, providers: &[&str]) -> WebSearchInput {
+        WebSearchInput {
+            providers: providers.iter().map(|name| name.to_string()).collect(),
+            ..input(Some(mode))
+        }
+    }
+
+    #[tokio::test]
+    async fn requested_providers_replace_the_configured_ones_for_one_call() {
+        let brave = Scripted::ok("brave", vec!["https://b.example/"]);
+        let tavily = Scripted::ok("tavily", vec!["https://t.example/"]);
+        let exa = Scripted::ok("exa", vec!["https://e.example/"]);
+        let keenable = Scripted::ok("keenable", vec!["https://k.example/"]);
+        let svc = router_service(vec![
+            (&BRAVE_SPEC, brave.clone()),
+            (&TAVILY_SPEC, tavily.clone()),
+            (&EXA_SPEC, exa.clone()),
+            (&KEENABLE_SPEC, keenable.clone()),
+        ]);
+        let calls = |provider: &Scripted| provider.calls.load(Ordering::SeqCst);
+
+        for mode in ["quick", "deep"] {
+            let out = svc.web_search(asking(mode, &["exa"])).await.expect(mode);
+            assert_eq!(out.search_provider, "exa", "{mode}");
+            assert_eq!(out.mode.as_deref(), Some(mode));
+            assert!(!out.fallback_used);
+        }
+        let out = svc
+            .web_search(asking("verify", &["exa", "keenable"]))
+            .await
+            .expect("verify");
+        assert_eq!(out.search_provider, "mixed");
+        assert_eq!(out.sources_count, 2);
+        assert_eq!((calls(&exa), calls(&keenable)), (3, 1));
+        assert_eq!((calls(&brave), calls(&tavily)), (0, 0));
+
+        // Nothing is remembered: the next call uses the configured order.
+        let out = svc.web_search(input(None)).await.expect("default");
+        assert_eq!(out.search_provider, "brave");
+    }
+
+    #[tokio::test]
+    async fn requested_providers_fail_without_trying_the_configured_ones() {
+        let brave = Scripted::ok("brave", vec!["https://b.example/"]);
+        let exa = Scripted::failing("exa", "HTTP 500");
+        let svc = router_service(vec![(&BRAVE_SPEC, brave.clone()), (&EXA_SPEC, exa)]);
+        for mode in ["quick", "deep", "verify"] {
+            let err = svc
+                .web_search(asking(mode, &["exa", "keenable"]))
+                .await
+                .expect_err(mode)
+                .to_string();
+            assert!(
+                err.contains("HTTP 500") && err.contains("KEENABLE_API_KEY"),
+                "{mode}: {err}"
+            );
+        }
+        assert_eq!(brave.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn requested_research_providers_replace_the_configured_ones() {
+        let tavily = Researcher::new(0, ResearchEnd::Report);
+        let slots: Vec<(&'static ProviderSpec, Arc<dyn SourceProvider>)> = vec![
+            (&TAVILY_SPEC, tavily.clone()),
+            (&EXA_SPEC, Researcher::new(0, ResearchEnd::Report)),
+            (&TINYFISH_SPEC, Researcher::new(0, ResearchEnd::Failed)),
+        ];
+        let svc = research_service("tavily", slots, 5_000);
+
+        let out = svc
+            .web_search(asking("research", &["exa"]))
+            .await
+            .expect("exa");
+        assert_eq!(out.search_provider, "exa");
+
+        let err = svc
+            .web_search(asking("research", &["tinyfish", "firecrawl"]))
+            .await
+            .expect_err("both fail")
+            .to_string();
+        assert!(
+            err.contains("quota") && err.contains("FIRECRAWL_API_KEY"),
+            "{err}"
+        );
+        assert_eq!(tavily.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn requested_providers_must_exist_and_serve_the_mode() {
+        let brave = Scripted::ok("brave", vec!["https://b.example/"]);
+        let svc = router_service(vec![(&BRAVE_SPEC, brave.clone())]);
+        for (mode, name) in [
+            ("quick", "nope"),
+            ("deep", "grok"),
+            ("research", "keenable"),
+        ] {
+            let err = svc
+                .web_search(asking(mode, &["brave", name]))
+                .await
+                .expect_err(name);
+            assert!(matches!(err, GrokSearchError::InvalidParams(_)), "{err}");
+            let err = err.to_string();
+            assert!(
+                err.contains(name) && err.contains(mode) && err.contains("valid: "),
+                "{err}"
+            );
+        }
+        assert_eq!(brave.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The configured chain is a default, not a limit on what a caller may
+    /// name.
+    #[tokio::test]
+    async fn requested_providers_may_be_outside_the_configured_chain() {
+        let svc = router_service_with(
+            &[
+                ("LLM_SEARCH_SOURCE_PROVIDERS", "brave"),
+                ("EXA_API_KEY", "test-key"),
+            ],
+            vec![(&BRAVE_SPEC, Scripted::ok("brave", vec![]))],
+        );
+        assert!(svc.source_entry("exa").is_ok());
+        assert!(matches!(
+            svc.source_entry("tinyfish"),
+            Err(GrokSearchError::MissingConfig("TINYFISH_API_KEY"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn requested_providers_use_the_router_on_the_grok_engine() {
+        let exa = Scripted::ok("exa", vec!["https://e.example/"]);
+        let mut svc = router_service(vec![(&EXA_SPEC, exa)]);
+        svc.config.search_engine = SearchEngine::Grok;
+        let out = svc
+            .web_search(asking("quick", &["exa"]))
+            .await
+            .expect("exa");
+        assert_eq!(out.search_provider, "exa");
+    }
+
+    #[test]
+    fn research_providers_must_have_a_research_api() {
+        for (name, valid) in [
+            ("tavily", true),
+            ("exa", true),
+            ("tinyfish", true),
+            ("firecrawl", true),
+            ("brave", true),
+            ("grok", true),
+            ("keenable", false),
+            ("nope", false),
+        ] {
+            let config = Config::from_env_map([("LLM_SEARCH_RESEARCH_PROVIDERS", name)]);
+            let result = validate_source_providers(&config);
+            assert_eq!(result.is_ok(), valid, "{name}");
+            if let Err(err) = result {
+                assert!(err.to_string().contains("firecrawl, brave, grok"), "{err}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn research_mode_runs_on_any_engine_and_tells_the_caller_to_resume() {
-        let provider = Researcher::new(usize::MAX, "completed");
+        let provider = Researcher::new(usize::MAX, ResearchEnd::Report);
         let mut svc = router_service(vec![(&TAVILY_SPEC, provider.clone())]);
         svc.config.research_max_wait = Some(std::time::Duration::from_millis(0));
         let out = svc
@@ -6283,7 +6719,7 @@ mod router_tests {
         assert!(notice.contains("research_id=\"res-1\""), "{notice}");
         assert!(out.warnings.iter().any(|w| w.contains("max_results")));
 
-        let done = Researcher::new(0, "completed");
+        let done = Researcher::new(0, ResearchEnd::Report);
         let mut svc = router_service(vec![(&TAVILY_SPEC, done)]);
         svc.config.research_max_wait = Some(std::time::Duration::from_secs(5));
         let out = svc
@@ -6641,6 +7077,35 @@ mod router_tests {
     }
 
     #[tokio::test]
+    async fn objective_reaches_the_provider_in_both_engines_without_a_warning() {
+        let goal = "Rank official docs first.";
+        let seen = |provider: &Scripted| {
+            let options = provider.seen_options.lock().unwrap().clone();
+            options.expect("options").objective
+        };
+
+        let exa = Scripted::ok("exa", vec!["https://e.example/"]);
+        let svc = router_service(vec![(&EXA_SPEC, exa.clone())]);
+        let out = svc
+            .web_search(WebSearchInput {
+                objective: Some(goal.to_string()),
+                ..input(None)
+            })
+            .await
+            .expect("search");
+        assert_eq!(seen(&exa).as_deref(), Some(goal));
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+
+        // The Grok engine takes its supplemental sources from the same chain.
+        let exa = Scripted::ok("exa", vec!["https://e.example/"]);
+        let svc = router_service(vec![(&EXA_SPEC, exa.clone())]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        svc.fetch_raw_extra_sources("q", Some(goal), 1, &SearchFilters::default(), deadline)
+            .await;
+        assert_eq!(seen(&exa).as_deref(), Some(goal));
+    }
+
+    #[tokio::test]
     async fn end_date_skips_providers_that_cannot_bound_it() {
         let tinyfish = Scripted::ok("tinyfish", vec!["https://f.example/"]);
         let exa = Scripted::ok("exa", vec!["https://e.example/"]);
@@ -6689,9 +7154,118 @@ mod router_tests {
                 "https://t.example/"
             ]
         );
-        // The shared URL keeps the provider that returned it first.
-        assert_eq!(out.sources[1].provider, "brave");
+        // The shared URL keeps the provider that ranked it higher.
+        assert_eq!(out.sources[1].provider, "tavily");
         assert!(out.notice.is_none());
+    }
+
+    // Regression: results used to be concatenated and then cut, so a full
+    // first provider pushed every result of the second one out.
+    #[tokio::test]
+    async fn verify_keeps_results_from_every_provider_within_max_results() {
+        let brave = Scripted::ok(
+            "brave",
+            vec![
+                "https://b1.example/",
+                "https://b2.example/",
+                "https://b3.example/",
+                "https://b4.example/",
+                "https://b5.example/",
+            ],
+        );
+        let tavily = Scripted::ok(
+            "tavily",
+            vec![
+                "https://t1.example/",
+                "https://t2.example/",
+                "https://t3.example/",
+                "https://t4.example/",
+                "https://t5.example/",
+            ],
+        );
+        let svc = router_service(vec![(&BRAVE_SPEC, brave), (&TAVILY_SPEC, tavily)]);
+
+        let mut request = input(Some("verify"));
+        request.max_results = Some(5);
+        let out = svc.web_search(request).await.expect("search");
+
+        let urls: Vec<&str> = out.sources.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://b1.example/",
+                "https://t1.example/",
+                "https://b2.example/",
+                "https://t2.example/",
+                "https://b3.example/"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_asks_every_listed_provider_once_and_no_other() {
+        let brave = Scripted::ok("brave", vec!["https://b.example/"]);
+        let tavily = Scripted::ok("tavily", vec!["https://t.example/"]);
+        let exa = Scripted::failing("exa", "down");
+        let keenable = Scripted::ok("keenable", vec!["https://k.example/"]);
+        let svc = router_service_with(
+            &[("LLM_SEARCH_VERIFY_PROVIDERS", "keenable,exa,brave")],
+            vec![
+                (&TAVILY_SPEC, tavily.clone()),
+                (&EXA_SPEC, exa.clone()),
+                (&BRAVE_SPEC, brave.clone()),
+                (&KEENABLE_SPEC, keenable.clone()),
+            ],
+        );
+
+        let mut request = input(Some("verify"));
+        request.hints.country = Some("tw".to_string());
+        let out = svc.web_search(request).await.expect("search");
+
+        for (provider, calls) in [(&brave, 1), (&exa, 1), (&keenable, 1), (&tavily, 0)] {
+            assert_eq!(
+                provider.calls.load(Ordering::SeqCst),
+                calls,
+                "{}",
+                provider.label
+            );
+        }
+        assert_eq!(out.search_provider, "mixed");
+        let urls: Vec<&str> = out.sources.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(urls, ["https://k.example/", "https://b.example/"]);
+        assert_eq!(out.fallbacks.len(), 1);
+        assert_eq!(out.fallbacks[0].provider, "exa");
+        // Warnings name the providers that answered, not a fixed pair.
+        assert!(
+            out.warnings.iter().any(|w| w.starts_with("keenable ")),
+            "{:?}",
+            out.warnings
+        );
+    }
+
+    #[test]
+    fn provider_status_reports_the_verify_list() {
+        let config = Config::from_env_map([
+            ("BRAVE_API_KEY", "brave-key"),
+            ("TAVILY_API_KEY", "tvly-key"),
+            ("KEENABLE_API_KEY", "keen-key"),
+            ("LLM_SEARCH_VERIFY_PROVIDERS", "keenable,exa,brave"),
+        ]);
+        let svc = SearchService::new(config).expect("router mode needs no Grok");
+        assert_eq!(
+            svc.provider_status()["web_search_order"]["verify"],
+            serde_json::json!({ "parallel": ["keenable", "brave"], "then": ["tavily"] })
+        );
+    }
+
+    #[test]
+    fn unknown_name_in_verify_list_is_rejected() {
+        let config = Config::from_env_map([("LLM_SEARCH_VERIFY_PROVIDERS", "brave,serpapi")]);
+        let err = validate_source_providers(&config).expect_err("must reject");
+        assert!(
+            err.to_string().contains("LLM_SEARCH_VERIFY_PROVIDERS"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -6755,7 +7329,7 @@ mod router_tests {
         let svc = router_service(vec![]);
         let err = svc.web_search(input(None)).await.expect_err("must fail");
         assert!(matches!(err, GrokSearchError::MissingConfig(_)), "{err}");
-        // Any one search-capable provider is enough, so the message names all five.
+        // Any one search-capable provider is enough, so the message names them all.
         let message = err.to_string();
         for key in [
             "BRAVE_API_KEY",
@@ -6763,9 +7337,43 @@ mod router_tests {
             "EXA_API_KEY",
             "TINYFISH_API_KEY",
             "FIRECRAWL_API_KEY",
+            "KEENABLE_API_KEY",
         ] {
             assert!(message.contains(key), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn long_objective_is_reported_only_when_keenable_serves() {
+        let long = "x".repeat(1_001);
+        for (spec, name, warns) in [
+            (&KEENABLE_SPEC, "keenable", true),
+            (&EXA_SPEC, "exa", false),
+        ] {
+            let provider = Scripted::ok(name, vec!["https://a.example/"]);
+            let svc = router_service(vec![(spec, provider)]);
+            let mut request = input(None);
+            request.objective = Some(long.clone());
+            let out = svc.web_search(request).await.expect("search");
+            assert_eq!(out.search_provider, name);
+            assert_eq!(!out.warnings.is_empty(), warns, "{:?}", out.warnings);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_keenable_falls_back_and_is_disclosed() {
+        let keenable = Scripted::failing("keenable", "Keenable returned HTTP 402 Payment Required");
+        let brave = Scripted::ok("brave", vec!["https://a.example/"]);
+        let svc = router_service_with(
+            &[("LLM_SEARCH_QUICK_ORDER", "keenable")],
+            vec![(&BRAVE_SPEC, brave), (&KEENABLE_SPEC, keenable)],
+        );
+
+        let out = svc.web_search(input(None)).await.expect("search");
+
+        assert_eq!(out.search_provider, "brave");
+        assert_eq!(out.fallbacks[0].provider, "keenable");
+        assert!(out.fallbacks[0].error.contains("402"));
     }
 
     #[tokio::test]

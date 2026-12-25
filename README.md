@@ -4,8 +4,9 @@ English | [繁體中文](README.zh.md)
 
 A fast web search and page-fetching MCP server for AI coding agents (Claude Code, Codex, and others), written in Rust.
 
-- **Smart search routing**: Routes queries across Brave and Tavily depending on the mode—fast lookups, deep content extraction, cross-checked results, or full research reports—with automatic fallback to Exa, TinyFish, and Firecrawl. Prefer Grok's synthesized answers? You can switch engines with one env var.
-- **Zero-key parsers + fallback fetch**: Reads GitHub (issues, PRs, releases), StackExchange, arXiv, and Wikipedia natively with no API key required. Any other URL flows through Tavily → Exa → TinyFish → Firecrawl until one succeeds.
+- **Smart search routing**: Routes queries across Brave and Tavily depending on the mode—fast lookups, deep content extraction, cross-checked results, or full research reports—with automatic fallback to Exa, TinyFish, Firecrawl, and Keenable. Prefer Grok's synthesized answers? You can switch engines with one env var.
+- **Your choice of provider**: Set which providers each mode uses, including research reports from Tavily, Exa, TinyFish, Firecrawl, Brave, or Grok. To try another one just once, ask for it: `--quick exa`, `--research tinyfish`.
+- **Zero-key parsers + fallback fetch**: Reads GitHub (issues, PRs, releases), StackExchange, arXiv, and Wikipedia natively with no API key required. Any other URL flows through Tavily → Exa → TinyFish → Firecrawl → Keenable until one succeeds.
 - **Traceable and safe by default**: Every result gets a `source_log` ID (`src_001`, etc.), fetched pages include a SHA-256 `content_hash` and `extracted_at` timestamp, fallback providers are always reported (`fallbacks` / `notice`), and API keys are redacted from all responses and error messages.
 
 Forked from [GrokSearch-rs](https://github.com/Episkey-G/GrokSearch-rs), with routing and traceability ideas adapted from [deepseek-harness-web-search-plugin](https://github.com/cloveric/deepseek-harness-web-search-plugin). See [Credits](#credits).
@@ -53,7 +54,7 @@ BRAVE_API_KEY = ""
 TAVILY_API_KEY = ""
 ```
 
-> You only need **one** of `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `TINYFISH_API_KEY`, or `FIRECRAWL_API_KEY` to get started with `web_search`. Adding both Brave and Tavily unlocks the full routing modes, and Tavily is required for `web_map`, `web_crawl`, and `mode=research`.
+> You only need **one** of `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `TINYFISH_API_KEY`, `FIRECRAWL_API_KEY`, or `KEENABLE_API_KEY` to get started with `web_search`. Adding both Brave and Tavily unlocks the full routing modes. `web_map` and `web_crawl` require Tavily; `mode=research` uses Tavily unless `LLM_SEARCH_RESEARCH_PROVIDERS` names others.
 
 ---
 
@@ -77,20 +78,22 @@ When using the default `brave` engine, pick a `mode` based on how thorough you n
 |---|---|---|
 | `quick` *(default)* | Brave first → falls back to Tavily on failure | Everyday lookups, docs, and news |
 | `deep` | Tavily `advanced` (includes a short answer + up to 6,000 chars per page) → falls back to Brave | Research when you need full page context, not just snippets |
-| `verify` | Brave and Tavily in parallel, merged and deduplicated | Fact-checking or high-stakes claims *(uses quota on both)* |
-| `research` | Tavily Research: multi-source report with citations *(works with any engine; requires Tavily key)* | Dedicated research reports when explicitly requested |
+| `verify` | Brave and Tavily in parallel (or the providers in `LLM_SEARCH_VERIFY_PROVIDERS`), merged by rank and deduplicated | Fact-checking or high-stakes claims *(uses quota on each)* |
+| `research` | A multi-source report from the providers in `LLM_SEARCH_RESEARCH_PROVIDERS`, tried in order *(default Tavily; works with any engine)* | Dedicated research reports when explicitly requested |
 
-If both Brave and Tavily fail, search falls back through **Exa → TinyFish → Firecrawl**. These are the default `quick` / `deep` orders; change them with `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` (see [Search Engine](#search-engine)). `provider_status` shows the order in effect.
+If both Brave and Tavily fail, search falls back through **Exa → TinyFish → Firecrawl → Keenable**. These are the default `quick` / `deep` orders; change them with `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` (see [Search Engine](#search-engine)). `provider_status` shows the order in effect.
 
 A few useful details:
-- **Date filtering**: Pass one of `recency_days`, `time_range`, or `start_date` / `end_date`. All three apply strict date filters on Brave, Tavily, and Exa. TinyFish only supports a start date, so it is skipped whenever `end_date` is set.
+- **Switching providers for one call (`providers`)**: Ask for a provider by name, for example `--quick exa`, `--verify exa,brave`, or `--research tinyfish`. The model turns that into `mode` and `providers` (one name or a list), which replaces the configured list for that call only. If every named provider fails, the call returns an error instead of using the others. `grok` works with `research` only; `keenable` has no research API.
+- **`objective` (required)**: The goal behind the query—which documents should rank first, which to exclude, and what facts to pull. It is sent unchanged to Exa (up to 4,096 characters) and to Keenable (cut at 1,000, with a warning); other providers ignore it. Calls from older clients that omit it still work.
+- **Date filtering**: Pass one of `recency_days`, `time_range`, or `start_date` / `end_date`. All three apply strict date filters on Brave, Tavily, Exa, and Keenable. TinyFish only supports a start date, so it is skipped whenever `end_date` is set.
 - **Tavily-specific options**: Parameters like `topic`, `search_depth`, `chunks_per_source`, `include_answer`, `include_raw_content`, `include_images`, and `include_domains_mode` only take effect when Tavily actually handles the request (`deep`, `verify`, or a fallback). Otherwise they are ignored and noted in `warnings`.
-- **Long-running `research` jobs**: `mode=research` waits up to 300s for `mini` or 900s for `pro` / `auto` (override with `LLM_SEARCH_RESEARCH_MAX_WAIT_SECONDS`). If it is still running at the timeout, it returns a `research_id` and status—call `web_search` again with that `research_id` to keep waiting. Supports `research_model`, `output_schema`, `citation_format`, and `output_length`. Note that `include_domains` acts as a soft preference (up to 20 domains) rather than a strict filter in research mode.
+- **Long-running `research` jobs**: `mode=research` waits up to 300s for `mini` or 900s for `pro` / `auto` (override with `LLM_SEARCH_RESEARCH_MAX_WAIT_SECONDS`). If it is still running at the timeout, it returns a `research_id` and status—call `web_search` again with that `research_id` to keep waiting. Supports `research_model`, `output_schema`, `citation_format`, and `output_length`; which of them apply depends on the provider (see [CONFIGURATION](docs/CONFIGURATION.md)), and unused ones are listed in `warnings`. With Tavily and TinyFish, `include_domains` acts as a soft preference (up to 20 domains) rather than a strict filter in research mode.
 
 ### How `web_fetch` Works
 
 1. **Built-in parsers (no API key needed)**: GitHub issues/PRs/releases, StackExchange, arXiv, and Wikipedia are parsed directly into structured Markdown.
-2. **General web pages**: Routed through **Tavily Extract → Exa → TinyFish → Firecrawl**, returning the first non-empty result. If Tavily's default depth comes back empty (common on JS-rendered pages), it automatically retries once with `advanced`.
+2. **General web pages**: Routed through **Tavily Extract → Exa → TinyFish → Firecrawl → Keenable**, returning the first non-empty result. If Tavily's default depth comes back empty (common on JS-rendered pages), it automatically retries once with `advanced`.
 3. **Batch requests (`urls`)**: When Tavily is first in line, all non-specialized URLs are bundled into a single Tavily call. Any pages Tavily misses fall back one by one to the remaining providers, keeping Tavily's original error reason in `failed`.
 4. Brave is search-only and does not participate in `web_fetch`.
 
@@ -102,9 +105,11 @@ A few useful details:
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_SEARCH_PROVIDER` | `brave` | Search engine for `web_search`. `brave` enables Brave/Tavily routing; `grok` uses Grok synthesized answers (`mode` is ignored). Unrecognized values log a warning and default to `brave`. |
-| `LLM_SEARCH_QUICK_ORDER` | `brave, tavily, exa, tinyfish, firecrawl` | Provider order for `mode=quick`. Accepts `a,b,c` or `[a, b, c]`. Listed providers go first in that order; unlisted ones follow in the default order. |
-| `LLM_SEARCH_DEEP_ORDER` | `tavily, brave, exa, tinyfish, firecrawl` | Provider order for `mode=deep`, same rules. |
+| `LLM_SEARCH_PROVIDER` | `brave` | Search engine for `web_search`. `brave` enables Brave/Tavily routing; `grok` uses Grok synthesized answers (`mode` is ignored, except `research` or when the call names `providers`). Unrecognized values log a warning and default to `brave`. |
+| `LLM_SEARCH_QUICK_ORDER` | `brave, tavily, exa, tinyfish, firecrawl, keenable` | Provider order for `mode=quick`. Accepts `a,b,c` or `[a, b, c]`. Listed providers go first in that order; unlisted ones follow in the default order. |
+| `LLM_SEARCH_DEEP_ORDER` | `tavily, brave, exa, tinyfish, firecrawl, keenable` | Provider order for `mode=deep`, same rules. |
+| `LLM_SEARCH_VERIFY_PROVIDERS` | `brave, tavily` | Providers `mode=verify` asks in parallel, as one name or a list. Only these are asked; the others step in when all of them fail. |
+| `LLM_SEARCH_RESEARCH_PROVIDERS` | `tavily` | Providers `mode=research` tries in order, as one name or a list: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`, `grok`. |
 | `BRAVE_API_KEY` | — | Brave Search API key (`BRAVE_SEARCH_API_KEY` is also accepted). |
 | `BRAVE_API_URL` | `https://api.search.brave.com` | Brave API base URL. |
 | `BRAVE_ENABLED` | `true` | Set to `false` to disable Brave. |
@@ -115,20 +120,21 @@ A few useful details:
 
 | Variable | Description |
 |---|---|
-| `EXA_API_KEY` | Exa — semantic search with native date/domain filters and page fetching. |
-| `TINYFISH_API_KEY` | TinyFish — search and JS-capable page fetching. |
-| `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL` | Firecrawl — last-resort fallback for search and page fetching. |
+| `EXA_API_KEY` | Exa — semantic search with native date/domain filters, page fetching, and research. |
+| `TINYFISH_API_KEY` | TinyFish — search, JS-capable page fetching, and research. |
+| `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL` | Firecrawl — last-resort fallback for search and page fetching, plus research. |
+| `KEENABLE_API_KEY` | Keenable — semantic search with native date/domain filters and page fetching. |
 | `GITHUB_TOKEN` | Raises GitHub API rate limits and unlocks private repos for the built-in GitHub parser. |
-| `LLM_SEARCH_SOURCE_PROVIDERS` | The providers to use, for both engines, as `a,b,c` or `[a, b, c]` (default: every configured one, in the order `tavily, exa, tinyfish, firecrawl, brave`). Engine `brave`: providers left out are not used, and the list sets the fallback order after Brave and Tavily (reorder whole modes with `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER`). Engine `grok`: sets the order of the extra sources. |
+| `LLM_SEARCH_SOURCE_PROVIDERS` | The providers to use, for both engines, as `a,b,c` or `[a, b, c]` (default: every configured one, in the order `tavily, exa, tinyfish, firecrawl, brave, keenable`). Engine `brave`: providers left out are used only when `LLM_SEARCH_RESEARCH_PROVIDERS` or a call's `providers` names them, and the list sets the fallback order after Brave and Tavily (reorder whole modes with `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER`). Engine `grok`: sets the order of the extra sources. |
 
-### Grok Engine *(only needed when `LLM_SEARCH_PROVIDER=grok`)*
+### Grok *(only needed for `LLM_SEARCH_PROVIDER=grok` or `research` with `grok`)*
 
 | Variable | Default | Description |
 |---|---|---|
 | `GROK_SEARCH_API_KEY` | — | API key for the gateway at `GROK_SEARCH_URL`. |
 | `GROK_SEARCH_URL` | `https://api.x.ai` | Gateway base URL (xAI, or any gateway that speaks `GROK_SEARCH_PROTOCOL`). |
-| `GROK_SEARCH_MODEL` | `grok-4-1-fast-reasoning` | Model name. |
-| `GROK_SEARCH_PROTOCOL` | `responses` | API format at `GROK_SEARCH_URL`: `responses` (`/v1/responses`) or `chat_completions` (`/v1/chat/completions`). Key and model stay `GROK_SEARCH_API_KEY` / `GROK_SEARCH_MODEL`. Local (stdio) only; remote HTTP mode always uses `responses`. |
+| `GROK_SEARCH_MODEL` | `grok-4-1-fast-reasoning` | Model name. `research` always uses `grok-4.20-multi-agent`. |
+| `GROK_SEARCH_PROTOCOL` | `responses` | API format at `GROK_SEARCH_URL`: `responses` (`/v1/responses`) or `chat_completions` (`/v1/chat/completions`). Key and model stay `GROK_SEARCH_API_KEY` / `GROK_SEARCH_MODEL`. `research` needs `responses`. Local (stdio) only; remote HTTP mode always uses `responses`. |
 | `GROK_SEARCH_EXTRA_SOURCES` | `3` | Number of extra web sources to attach alongside Grok's answer. |
 
 Grok also supports OAuth via `llm-search login` / `status` / `logout` with `GROK_SEARCH_AUTH_MODE=oauth`. This flow is inherited from upstream and may violate xAI's Terms of Service—use it at your own discretion.
@@ -172,7 +178,7 @@ LLM_SEARCH_BIND=127.0.0.1:8080 target/release-http/llm-search --http
 ```
 
 The server stores no API keys. Callers pass their own keys per request via HTTP headers:
-`X-Brave-Api-Key`, `X-Tavily-Api-Key`, `X-Exa-Api-Key`, `X-Tinyfish-Api-Key`, `X-Firecrawl-Api-Key`, `X-Grok-Api-Key`, `X-GitHub-Token`.
+`X-Brave-Api-Key`, `X-Tavily-Api-Key`, `X-Exa-Api-Key`, `X-Tinyfish-Api-Key`, `X-Firecrawl-Api-Key`, `X-Keenable-Api-Key`, `X-Grok-Api-Key`, `X-GitHub-Token`.
 
 Put a TLS reverse proxy in front of it for production (a `Caddyfile` and `docker-compose.yml` are included in the repo).
 

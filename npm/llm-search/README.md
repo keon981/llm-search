@@ -1,6 +1,10 @@
 # @keon981/llm-search
 
-Prebuilt binary for the llm-search MCP server (Brave / Tavily routed web search, multi-provider page fetch). No Rust toolchain needed.
+Prebuilt binary for the llm-search MCP server: web search, page fetching, and research reports for AI coding agents. No Rust toolchain needed.
+
+- Search with `quick`, `deep`, `verify`, or `research` mode across Brave, Tavily, Exa, TinyFish, Firecrawl, and Keenable.
+- Choose the providers for each mode, or switch for one call by asking for it: `--quick exa`, `--research tinyfish`.
+- One API key is enough to start.
 
 ```bash
 npm install -g @keon981/llm-search

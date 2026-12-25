@@ -9,9 +9,13 @@ use serde_json::{Map, Value};
 use crate::error::{GrokSearchError, Result};
 use crate::model::search::{SearchHints, TimeRange};
 
+/// Exa's `objective` limit.
+pub(crate) const MAX_OBJECTIVE_CHARS: usize = 4096;
+
 /// `web_search` arguments beyond the original set.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchExtensions {
+    pub objective: Option<String>,
     pub time_range: Option<String>,
     pub start_date: Option<String>,
     pub end_date: Option<String>,
@@ -38,6 +42,21 @@ fn opt_str(args: &Value, tool: &str, key: &str) -> Result<Option<String>> {
             Ok(Some(value.trim().to_string()))
         }
         Some(_) => Err(invalid(format!("{tool}.{key} must be a non-empty string"))),
+    }
+}
+
+/// `web_search.objective`, kept exactly as written. The schema requires it,
+/// but clients with an older schema omit it and a `research_id` resume may
+/// send it blank, so both mean "none" instead of failing the call.
+fn parse_objective(args: &Value) -> Result<Option<String>> {
+    match args.get("objective") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
+        Some(Value::String(value)) if value.chars().count() > MAX_OBJECTIVE_CHARS => Err(invalid(
+            format!("web_search.objective must be at most {MAX_OBJECTIVE_CHARS} characters"),
+        )),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(invalid("web_search.objective must be a string".to_string())),
     }
 }
 
@@ -232,12 +251,30 @@ pub fn parse_search_extensions(
     }
 
     Ok(SearchExtensions {
+        objective: parse_objective(args)?,
         time_range,
         start_date,
         end_date,
         hints,
         tavily,
     })
+}
+
+/// `web_search.providers`: one name, `a,b`, or an array of names.
+pub fn parse_providers(args: &Value) -> Result<Vec<String>> {
+    let names = match args.get("providers") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(names)) => names.clone(),
+        Some(Value::Array(_)) => opt_string_array(args, "web_search", "providers")?
+            .unwrap_or_default()
+            .join(","),
+        Some(_) => {
+            return Err(invalid(
+                "web_search.providers must be a string or an array of strings".to_string(),
+            ))
+        }
+    };
+    Ok(crate::config::split_names(&names))
 }
 
 /// `web_search` research fields (`mode=research`), returned under Tavily
@@ -419,6 +456,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn providers_accept_a_string_or_an_array() {
+        let parse = |value: Value| parse_providers(&json!({ "providers": value }));
+        assert_eq!(parse(json!("Exa")).unwrap(), ["exa"]);
+        assert_eq!(parse(json!("exa, brave")).unwrap(), ["exa", "brave"]);
+        assert_eq!(parse(json!(["exa", "brave"])).unwrap(), ["exa", "brave"]);
+        assert!(parse(Value::Null).unwrap().is_empty());
+        assert!(parse_providers(&json!({})).unwrap().is_empty());
+        assert!(parse(json!(3)).is_err());
+        assert!(parse(json!(["exa", 3])).is_err());
+    }
+
+    #[test]
     fn research_params_validate() {
         let (params, id) = parse_research_params(&json!({
             "research_model": "Pro", "citation_format": "apa", "output_length": "short",
@@ -495,6 +544,31 @@ mod tests {
             parse_search_extensions(&json!({}), false, false).unwrap(),
             SearchExtensions::default()
         );
+    }
+
+    #[test]
+    fn objective_is_kept_verbatim_and_optional() {
+        let parse = |args: Value| parse_search_extensions(&args, false, false);
+        let text = " Rank official docs first.\nExclude forums. ";
+        assert_eq!(
+            parse(json!({ "objective": text }))
+                .unwrap()
+                .objective
+                .as_deref(),
+            Some(text)
+        );
+        for blank in [
+            json!({}),
+            json!({ "objective": null }),
+            json!({ "objective": " " }),
+        ] {
+            assert_eq!(parse(blank).unwrap().objective, None);
+        }
+        // The limit counts characters, not bytes.
+        let longest = "字".repeat(MAX_OBJECTIVE_CHARS);
+        assert!(parse(json!({ "objective": longest })).is_ok());
+        assert!(parse(json!({ "objective": format!("{longest}字") })).is_err());
+        assert!(parse(json!({ "objective": 1 })).is_err());
     }
 
     #[test]

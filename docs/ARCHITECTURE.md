@@ -11,14 +11,14 @@ MCP client
        web_search
          engine brave (default): mode router over providers
            quick / deep  -> ordered chain (LLM_SEARCH_QUICK_ORDER / _DEEP_ORDER)
-           verify        -> Brave + Tavily in parallel, merged
-           research      -> Tavily Research (also on engine grok)
+           verify        -> LLM_SEARCH_VERIFY_PROVIDERS in parallel, merged
+           research      -> LLM_SEARCH_RESEARCH_PROVIDERS in order (also on engine grok)
          engine grok: Grok answer + source chain for extra / fallback sources
            protocol responses        -> src/providers/grok.rs
            protocol chat_completions -> src/providers/openai_compatible.rs
        web_fetch  -> specialists (src/sources/) -> provider chain
        web_map / web_crawl -> Tavily
-  -> src/providers/        brave, tavily, exa, tinyfish, firecrawl, grok, openai_compatible
+  -> src/providers/        brave, tavily, exa, tinyfish, firecrawl, keenable, grok, openai_compatible
   -> src/cache.rs          session cache behind get_sources
 ```
 
@@ -26,7 +26,7 @@ MCP client
 
 | Tool | Served by |
 |---|---|
-| `web_search` | The engine chosen by `LLM_SEARCH_PROVIDER` (`brave` or `grok`); `mode=research` always uses Tavily Research. |
+| `web_search` | The engine chosen by `LLM_SEARCH_PROVIDER` (`brave` or `grok`); `mode=research` uses `LLM_SEARCH_RESEARCH_PROVIDERS` on both. |
 | `get_sources` | The session cache, by `session_id` (search results and remote crawl pages). No provider call. |
 | `web_fetch` | Specialist parsers first, then the provider chain. |
 | `web_map` | Tavily Map. |
@@ -40,17 +40,18 @@ MCP client
 
 - **quick** — default order Brave, Tavily, then the rest of the source chain. The first provider with results serves the response.
 - **deep** — default order Tavily (advanced depth, with an answer and page text), Brave, then the rest of the chain.
-- **verify** — Brave and Tavily in parallel, merged and deduplicated (`search_provider: "mixed"` when both answered); the rest of the chain only if both fail.
-- **research** — starts (or, with `research_id`, resumes) a Tavily Research task and polls it (2 s growing ×1.5 to 10 s) up to the wait limit; past the limit it returns the task id and status instead of failing.
+- **verify** — the providers in `LLM_SEARCH_VERIFY_PROVIDERS` (default Brave and Tavily) in parallel, merged round-robin by rank and deduplicated (`search_provider: "mixed"` when more than one answered); the rest of the chain only if all of them fail.
+- **research** — walks `LLM_SEARCH_RESEARCH_PROVIDERS` (default Tavily) until one completes a report. Each provider implements `ResearchProvider` (`src/research.rs`): start a task and read its state. The shared loop polls (2 s growing ×1.5 to 10 s) up to the wait limit; past the limit it returns the task id and status instead of failing. A failed task moves to the next provider; one that is or may still be running does not. `research_id` resumes a task with the provider named in its prefix (Tavily ids have none). Brave and Grok hold one request open until the report is done, so they have no id.
 
-`LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` reorder quick and deep: listed providers first, unlisted configured ones behind them in the default order. Parameters never change the order.
+`LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` reorder quick and deep: listed providers first, unlisted configured ones behind them in the default order. Only the `providers` parameter overrides this: it replaces the list for that one call in every mode, and no other provider steps in when the named ones fail.
 
-Request parameters come in three kinds:
+Request parameters come in four kinds:
 
 | Kind | Examples | Provider that cannot honor it |
 |---|---|---|
 | Strict filter | date window, `include_domains` / `exclude_domains` | Skipped for this request |
 | Hint | `country`, `language`, `safe_search`, `exact_match` | Ignores it; `warnings` says so |
+| Goal | `objective` (required by the tool schema; only Exa and Keenable use it) | Ignores it without a warning, because every search carries one |
 | Tavily-only | `topic`, `search_depth`, `include_answer`, … | Applied only when Tavily serves; otherwise listed in `warnings` |
 
 ## Engine `grok`
@@ -64,7 +65,7 @@ The Grok engine asks a model with built-in web search to write the answer, then 
 
 ## Source chain
 
-The ordered list of configured providers: `tavily, exa, tinyfish, firecrawl, brave` by default, or exactly `LLM_SEARCH_SOURCE_PROVIDERS` when set. It serves search fallback in both engines and generic `web_fetch`. The first provider with usable output wins. Providers that cannot honor a strict filter are skipped instead of silently violating it. One deadline covers the whole walk, so a hanging provider stops the walk instead of giving every later provider a fresh full timeout.
+The ordered list of configured providers: `tavily, exa, tinyfish, firecrawl, brave, keenable` by default, or exactly `LLM_SEARCH_SOURCE_PROVIDERS` when set. It serves search fallback in both engines and generic `web_fetch`. The first provider with usable output wins. Providers that cannot honor a strict filter are skipped instead of silently violating it. One deadline covers the whole walk, so a hanging provider stops the walk instead of giving every later provider a fresh full timeout.
 
 `web_map` and `web_crawl` are not chain positions: they use Tavily whenever `TAVILY_API_KEY` is configured, even when the chain leaves Tavily out.
 

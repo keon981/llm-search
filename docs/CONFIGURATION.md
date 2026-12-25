@@ -8,7 +8,7 @@ llm-search merges configuration from three layers:
 2. **TOML config file** — `$LLM_SEARCH_CONFIG` if set, otherwise `<home>/.config/grok-search-rs/config.toml`. `<home>` is `$HOME` on Unix / Git Bash, `%USERPROFILE%` on native Windows shells (PowerShell, cmd). See [Config file](#config-file).
 3. **Built-in defaults** (lowest).
 
-**Naming.** A setting is named after what it belongs to: llm-search's own settings use `LLM_SEARCH_*`, a provider's settings use that provider's name (`BRAVE_*`, `TAVILY_*`, `EXA_*`, `TINYFISH_*`, `FIRECRAWL_*`), and the Grok engine's settings use `GROK_SEARCH_*`.
+**Naming.** A setting is named after what it belongs to: llm-search's own settings use `LLM_SEARCH_*`, a provider's settings use that provider's name (`BRAVE_*`, `TAVILY_*`, `EXA_*`, `TINYFISH_*`, `FIRECRAWL_*`, `KEENABLE_*`), and the Grok engine's settings use `GROK_SEARCH_*`.
 
 Booleans accept `1`, `true`, or `yes` as enabled; any other value is disabled.
 
@@ -28,12 +28,13 @@ Both carry the same values. This document uses env names; on the remote transpor
 | Exa API key | `EXA_API_KEY` | `X-Exa-Api-Key` |
 | TinyFish API key | `TINYFISH_API_KEY` | `X-Tinyfish-Api-Key` |
 | Firecrawl API key | `FIRECRAWL_API_KEY` | `X-Firecrawl-Api-Key` |
+| Keenable API key | `KEENABLE_API_KEY` | `X-Keenable-Api-Key` |
 | GitHub token | `GITHUB_TOKEN` | `X-GitHub-Token` |
 | Grok API key | `GROK_SEARCH_API_KEY` | `X-Grok-Api-Key` |
 | Grok gateway URL | `GROK_SEARCH_URL` | `X-Grok-Base-Url` (HTTPS only) |
 | Grok model | `GROK_SEARCH_MODEL` | `X-Grok-Model` |
 
-Only these nine are accepted as headers. Everything else (engine choice, orders, timeouts, budgets, provider base URLs, feature toggles) is **operator-fixed**: set once in the server's environment. `GROK_SEARCH_URL` / `GROK_SEARCH_MODEL` also have operator defaults that the headers override per request.
+Only these ten are accepted as headers. Everything else (engine choice, orders, timeouts, budgets, provider base URLs, feature toggles) is **operator-fixed**: set once in the server's environment. `GROK_SEARCH_URL` / `GROK_SEARCH_MODEL` also have operator defaults that the headers override per request.
 
 Over HTTP the server strips these from its own environment at startup, so they never apply to a request: every API key above, `BRAVE_SEARCH_API_KEY`, `GROK_SEARCH_PROTOCOL`, and OAuth (`GROK_SEARCH_AUTH_MODE` / `GROK_SEARCH_AUTH_FILE`). The remote server therefore speaks only the Grok **Responses** protocol and never uses OAuth; both other options are stdio-only.
 
@@ -62,11 +63,26 @@ claude mcp add --transport http llm-search https://<host>/mcp \
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_SEARCH_PROVIDER` | `brave` | Engine for `web_search`. `brave`: route across search providers by `mode`. `grok`: the Grok engine writes the answer and the source chain adds sources (`mode` is ignored, except `research`). Unknown values log a warning and use `brave`. |
+| `LLM_SEARCH_PROVIDER` | `brave` | Engine for `web_search`. `brave`: route across search providers by `mode`. `grok`: the Grok engine writes the answer and the source chain adds sources (`mode` is ignored, except `research` or when the call names `providers`). Unknown values log a warning and use `brave`. |
 | `LLM_SEARCH_QUICK_ORDER` | unset | `mode=quick` provider order, as `a,b,c` or `[a, b, c]`. Listed providers go first in that order; unlisted configured ones follow in the default order (Brave, Tavily, then the source chain). Listed but unconfigured providers are skipped. Unknown names fail at startup. |
 | `LLM_SEARCH_DEEP_ORDER` | unset | Same for `mode=deep` (default Tavily, Brave, then the source chain). |
+| `LLM_SEARCH_VERIFY_PROVIDERS` | `brave,tavily` | Providers `mode=verify` asks in parallel, as one name, `a,b,c` or `[a, b, c]`. Only these are asked; the rest of the chain is used when all of them fail. Unconfigured providers are skipped, unknown names fail at startup. |
+| `LLM_SEARCH_RESEARCH_PROVIDERS` | `tavily` | Providers `mode=research` tries in order, in the same forms. Valid names: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`, `grok`. Unconfigured providers are skipped; a name without a research API fails at startup. |
 
-`mode=verify` always runs Brave and Tavily in parallel, then the rest of the chain if both fail. `mode=research` uses Tavily Research on either engine. `provider_status` shows the order in effect for each mode.
+`mode=verify` merges its providers round-robin (each one's first result, then each one's second), so `max_results` never drops a provider that ranked behind another. `provider_status` shows the order in effect for each mode.
+
+The `web_search` parameter `providers` (one name, `a,b`, or an array) replaces the list for one call in any mode. It may name a provider the configured chain leaves out, as long as its key is set, and it uses the router even with `LLM_SEARCH_PROVIDER=grok`. Nothing outside the named providers is tried, and nothing is remembered for the next call.
+
+`mode=research` works on either engine. It moves to the next provider only when one fails; a task still running at the wait limit returns its `research_id` instead. Inputs a provider has no equivalent for are not sent and are listed in `warnings`.
+
+| Provider | API | `research_model` `mini` / `auto` / `pro` | Also uses | Resumable |
+| --- | --- | --- | --- | --- |
+| `tavily` | Tavily Research | `mini` / `auto` / `pro` | `output_schema`, `citation_format`, `output_length`, `include_domains`, `exclude_domains` | yes, bare id |
+| `exa` | Exa Agent | effort `low` / `medium` / `high` | `output_schema` | yes, `exa:…` |
+| `tinyfish` | TinyResearch | mode `deep` / `deep` / `max` | `include_domains`, `exclude_domains`, `language` | yes, `tinyfish:…` |
+| `firecrawl` | Firecrawl Agent | effort `low` / `medium` / `high` | `output_schema` | yes, `firecrawl:…` |
+| `brave` | Brave Answers research mode | 120 / 180 / 300 s of research | `country`, `language`, `safe_search` | no; returns no `sources` |
+| `grok` | xAI multi-agent (`GROK_SEARCH_PROTOCOL=responses`) | effort `low` / `medium` / `high` | one of `include_domains` / `exclude_domains`, up to 5 | no |
 
 ## Brave
 
@@ -151,6 +167,7 @@ Search and fetch APIs built for agents (no credits consumed; rate limits apply �
 | `TINYFISH_API_KEY` | unset | Enables TinyFish search and fetch. One key serves both endpoints. |
 | `TINYFISH_SEARCH_API_URL` | `https://api.search.tinyfish.ai` | Search endpoint (GET). |
 | `TINYFISH_FETCH_API_URL` | `https://api.fetch.tinyfish.ai` | Fetch endpoint (POST). |
+| `TINYFISH_RESEARCH_API_URL` | `https://agent.tinyfish.ai` | TinyResearch endpoint (`mode=research`). |
 | `TINYFISH_ENABLED` | `true` | Set to `false` to disable TinyFish even if a key is configured. |
 
 Domain filters map to TinyFish's `include_domains` / `exclude_domains`. The date window maps to `recency_minutes`, which only has a lower bound, so TinyFish is skipped when `end_date` is set.
@@ -165,15 +182,29 @@ Semantic (embeddings-first) search with native domain and published-date filters
 | `EXA_API_URL` | `https://api.exa.ai` | Exa API base URL. |
 | `EXA_ENABLED` | `true` | Set to `false` to disable Exa even if a key is configured. |
 
+Every search requests `contents.highlights`, so each result's `description` carries Exa's excerpts from the page (separate excerpts are joined by a `[...]` line). The tool's `objective` is sent unchanged with the query.
+
+## Keenable
+
+Semantic search and fetch with native domain and published-date filters. By default it is tried last in every chain; name it in an order variable to move it up.
+
+| Variable | Default | Description |
+|---|---|---|
+| `KEENABLE_API_KEY` | unset | Enables Keenable search and fetch. |
+| `KEENABLE_API_URL` | `https://api.keenable.ai` | Keenable API base URL. |
+| `KEENABLE_ENABLED` | `true` | Set to `false` to disable Keenable even if a key is configured. |
+
+Each result's `description` carries an excerpt of up to 2,000 characters. `objective` is sent with the query; Keenable accepts 1,000 characters, so a longer one is cut and reported in `warnings`. One `include_domains` entry maps to Keenable's `site` parameter, several become `site:` operators in the query.
+
 ## Source chain
 
 The source chain is the ordered list of configured providers. Search fallback (after Brave and Tavily in `quick` / `deep`, or after Grok in the Grok engine) and generic `web_fetch` walk it in order; the first provider with usable output wins. Providers that cannot honor a filter are skipped for that request. The whole walk shares one deadline (`LLM_SEARCH_TIMEOUT_SECONDS`), so a slow provider cannot multiply the budget by the chain length.
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_SEARCH_SOURCE_PROVIDERS` | unset | The providers to use and their chain order, as `a,b,c` or `[a, b, c]` (valid names: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`). Providers left out are not used by either engine. Unset = every configured provider in the order `tavily, exa, tinyfish, firecrawl, brave`. Unknown names fail at startup. |
+| `LLM_SEARCH_SOURCE_PROVIDERS` | unset | The providers to use and their chain order, as `a,b,c` or `[a, b, c]` (valid names: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`, `keenable`). Providers left out are used only when `LLM_SEARCH_RESEARCH_PROVIDERS` or a call's `providers` names them. Unset = every configured provider in the order `tavily, exa, tinyfish, firecrawl, brave, keenable`. Unknown names fail at startup. |
 
-**Providers and specialist extractors are different things.** A provider (Brave, Tavily, Exa, TinyFish, Firecrawl) is an external service behind an API key. A specialist extractor (GitHub, StackExchange, arXiv, Wikipedia) is a key-free parser for one family of URLs; it is never configured and never part of the chain. With **no provider configured**, `web_fetch` still reads those four families and fails on every other URL.
+**Providers and specialist extractors are different things.** A provider (Brave, Tavily, Exa, TinyFish, Firecrawl, Keenable) is an external service behind an API key. A specialist extractor (GitHub, StackExchange, arXiv, Wikipedia) is a key-free parser for one family of URLs; it is never configured and never part of the chain. With **no provider configured**, `web_fetch` still reads those four families and fails on every other URL.
 
 ## Timeouts and cache
 
@@ -234,6 +265,8 @@ TOML keys use lowercase `snake_case`; env names use `UPPER_CASE`. The names are 
 | `llm_search_provider` | `LLM_SEARCH_PROVIDER` |
 | `quick_order` | `LLM_SEARCH_QUICK_ORDER` |
 | `deep_order` | `LLM_SEARCH_DEEP_ORDER` |
+| `verify_providers` (string or array) | `LLM_SEARCH_VERIFY_PROVIDERS` |
+| `research_providers` (string or array) | `LLM_SEARCH_RESEARCH_PROVIDERS` |
 | `source_providers` | `LLM_SEARCH_SOURCE_PROVIDERS` |
 | `brave_api_key` | `BRAVE_API_KEY` |
 | `brave_api_url` | `BRAVE_API_URL` |
@@ -247,10 +280,14 @@ TOML keys use lowercase `snake_case`; env names use `UPPER_CASE`. The names are 
 | `tinyfish_api_key` | `TINYFISH_API_KEY` |
 | `tinyfish_search_api_url` | `TINYFISH_SEARCH_API_URL` |
 | `tinyfish_fetch_api_url` | `TINYFISH_FETCH_API_URL` |
+| `tinyfish_research_api_url` | `TINYFISH_RESEARCH_API_URL` |
 | `tinyfish_enabled` | `TINYFISH_ENABLED` |
 | `firecrawl_api_key` | `FIRECRAWL_API_KEY` |
 | `firecrawl_api_url` | `FIRECRAWL_API_URL` |
 | `firecrawl_enabled` | `FIRECRAWL_ENABLED` |
+| `keenable_api_key` | `KEENABLE_API_KEY` |
+| `keenable_api_url` | `KEENABLE_API_URL` |
+| `keenable_enabled` | `KEENABLE_ENABLED` |
 | `github_token` | `GITHUB_TOKEN` |
 | `grok_api_key` | `GROK_SEARCH_API_KEY` |
 | `grok_api_url` | `GROK_SEARCH_URL` |

@@ -21,6 +21,7 @@ pub mod model;
 pub mod oauth;
 pub mod providers;
 pub mod redact;
+pub mod research;
 pub mod service;
 pub mod sources;
 pub mod tool_params;

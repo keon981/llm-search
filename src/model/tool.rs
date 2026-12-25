@@ -7,6 +7,10 @@ use crate::sources::SourceType;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WebSearchInput {
     pub query: String,
+    /// Goal this search serves, forwarded unchanged to providers that take
+    /// one (Exa, Keenable). The tool schema requires it; calls without it still work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
     pub platform: Option<String>,
     pub model: Option<String>,
     pub extra_sources: Option<usize>,
@@ -24,6 +28,10 @@ pub struct WebSearchInput {
     /// `"deep"`, or `"verify"`. Ignored, with a warning, in Grok mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Providers for this call only, replacing the configured list for the
+    /// mode. Empty uses the configuration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
     /// Router mode only: results to return, clamped to 1..=20 (default 5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_results: Option<usize>,
@@ -125,11 +133,11 @@ pub struct WebSearchOutput {
     /// Query-level images (Tavily `include_images`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<serde_json::Value>,
-    /// `mode=research`: the Tavily research task id (pass it back as
+    /// `mode=research`: the research task id (pass it back as
     /// `research_id` to keep waiting).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research_id: Option<String>,
-    /// `mode=research`: Tavily's task status (`completed`, or still running).
+    /// `mode=research`: the provider's task status (`completed`, or still running).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     /// `mode=research`: seconds this call waited.

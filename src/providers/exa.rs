@@ -7,14 +7,20 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::error::{GrokSearchError, Result};
 use crate::model::search::SearchFilters;
 use crate::model::source::{FetchedPage, Source};
+use crate::model::tool::WebSearchInput;
+use crate::research::{
+    by_model, cited_sources, completed, content_text, failure_reason, poll_failure, started_id,
+    ResearchProvider, ResearchReport, ResearchStart, ResearchState,
+};
 
-use super::http::{build_client, post_json_with_header_auth};
+use super::http::{build_client, post_json_with_header_auth, send_json};
 
 /// Exa's canonical auth channel. The docs also describe `Authorization:
 /// Bearer` as accepted, but every reference example uses this header — stick
@@ -23,6 +29,10 @@ const AUTH_HEADER: &str = "x-api-key";
 
 /// Exa's public `numResults` ceiling.
 const MAX_NUM_RESULTS: usize = 100;
+
+/// Marks the gap between two excerpts of one page, so they are not read (or
+/// quoted) as continuous text.
+const HIGHLIGHT_SEPARATOR: &str = "\n[...]\n";
 
 #[derive(Clone)]
 pub struct ExaProvider {
@@ -57,10 +67,12 @@ impl ExaProvider {
     pub async fn search(
         &self,
         query: &str,
+        objective: Option<&str>,
         max_results: usize,
         filters: &SearchFilters,
     ) -> Result<Vec<Source>> {
-        let body = exa_search_request_body(query, max_results, filters, now_unix_seconds());
+        let body =
+            exa_search_request_body(query, objective, max_results, filters, now_unix_seconds());
         let raw = post_json_with_header_auth(
             &self.client,
             &self.endpoint("search"),
@@ -92,11 +104,13 @@ fn now_unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-/// Search body without contents options: results carry metadata only
-/// (title/url/publishedDate), keeping per-call cost at the base search rate —
-/// inline page text comes from the shared enrichment pipeline, not from Exa.
+/// Search body with `contents.highlights`: without `contents` Exa returns
+/// metadata only (title/url/publishedDate). Bare `true` lets Exa size each
+/// excerpt; full page text still comes from the shared enrichment pipeline.
+/// `objective` is the goal behind the query and is sent unchanged.
 pub fn exa_search_request_body(
     query: &str,
+    objective: Option<&str>,
     max_results: usize,
     filters: &SearchFilters,
     now_unix: u64,
@@ -104,8 +118,12 @@ pub fn exa_search_request_body(
     let mut body = json!({
         "query": query,
         "numResults": max_results.clamp(1, MAX_NUM_RESULTS),
+        "contents": { "highlights": true },
     });
     let object = body.as_object_mut().expect("literal object");
+    if let Some(objective) = objective {
+        object.insert("objective".into(), json!(objective));
+    }
     if !filters.include_domains.is_empty() {
         object.insert("includeDomains".into(), json!(filters.include_domains));
     }
@@ -171,8 +189,17 @@ pub fn normalize_exa_results(raw: &Value) -> Vec<Source> {
             if let Some(title) = item.get("title").and_then(Value::as_str) {
                 source = source.with_title(title);
             }
-            if let Some(summary) = item.get("summary").and_then(Value::as_str) {
-                source = source.with_description(summary);
+            let highlights: Vec<&str> = item
+                .get("highlights")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .collect();
+            if !highlights.is_empty() {
+                source = source.with_description(highlights.join(HIGHLIGHT_SEPARATOR));
             }
             if let Some(date) = item.get("publishedDate").and_then(Value::as_str) {
                 source = source.with_published_date(date);
@@ -226,4 +253,80 @@ pub fn parse_exa_contents(raw: &Value, url: &str) -> Result<FetchedPage> {
     Err(GrokSearchError::Provider(format!(
         "Exa contents failed for {url}: {detail}"
     )))
+}
+
+/// Exa Agent: `POST /agent/runs`, then `GET /agent/runs/{id}`.
+#[async_trait]
+impl ResearchProvider for ExaProvider {
+    fn used_inputs(&self, _input: &WebSearchInput) -> Vec<&'static str> {
+        vec!["output_schema"]
+    }
+
+    async fn start_research(
+        &self,
+        input: &WebSearchInput,
+        _wait: Duration,
+    ) -> Result<ResearchStart> {
+        let raw = post_json_with_header_auth(
+            &self.client,
+            &self.endpoint("agent/runs"),
+            (AUTH_HEADER, &self.api_key),
+            &exa_agent_body(input),
+            "Exa",
+        )
+        .await?;
+        started_id(&raw, "id", "Exa")
+    }
+
+    async fn poll_research(&self, id: &str) -> Result<ResearchState> {
+        let request = self
+            .client
+            .get(self.endpoint(&format!("agent/runs/{id}")))
+            .header(AUTH_HEADER, &self.api_key);
+        let raw = send_json(request, "Exa")
+            .await
+            .map_err(|failure| poll_failure(failure, id, "Exa"))?;
+        Ok(parse_exa_run(&raw))
+    }
+}
+
+pub fn exa_agent_body(input: &WebSearchInput) -> Value {
+    let mut body = json!({
+        "query": input.query.trim(),
+        "effort": by_model(input, "low", "medium", "high"),
+    });
+    if let Some(schema) = input.research.get("output_schema") {
+        body["outputSchema"] = schema.clone();
+    }
+    body
+}
+
+pub fn parse_exa_run(raw: &Value) -> ResearchState {
+    let status = raw
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("queued");
+    match status {
+        "completed" => {
+            let output = raw.get("output");
+            let field = |name: &str| {
+                output
+                    .and_then(|output| output.get(name))
+                    .filter(|value| !value.is_null())
+            };
+            completed(ResearchReport {
+                content: content_text(field("structured").or_else(|| field("text"))),
+                sources: cited_sources(field("grounding"), "exa"),
+                note: raw
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| reason.ends_with("_reached"))
+                    .map(str::to_string),
+            })
+        }
+        "failed" | "cancelled" => {
+            ResearchState::Failed(failure_reason(&[raw.get("error"), raw.get("stopReason")]))
+        }
+        other => ResearchState::Running(other.to_string()),
+    }
 }
