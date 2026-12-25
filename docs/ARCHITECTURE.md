@@ -18,7 +18,7 @@ MCP client
            protocol chat_completions -> src/providers/openai_compatible.rs
        web_fetch  -> specialists (src/sources/) -> provider chain
        web_map / web_crawl -> Tavily
-  -> src/providers/        brave, tavily, exa, tinyfish, firecrawl, grok, openai_compatible
+  -> src/providers/        brave, tavily, exa, tinyfish, firecrawl, keenable, grok, openai_compatible
   -> src/cache.rs          session cache behind get_sources
 ```
 
@@ -51,7 +51,7 @@ Request parameters come in four kinds:
 |---|---|---|
 | Strict filter | date window, `include_domains` / `exclude_domains` | Skipped for this request |
 | Hint | `country`, `language`, `safe_search`, `exact_match` | Ignores it; `warnings` says so |
-| Goal | `objective` (required by the tool schema; only Exa uses it) | Ignores it without a warning, because every search carries one |
+| Goal | `objective` (required by the tool schema; only Exa and Keenable use it) | Ignores it without a warning, because every search carries one |
 | Tavily-only | `topic`, `search_depth`, `include_answer`, … | Applied only when Tavily serves; otherwise listed in `warnings` |
 
 ## Engine `grok`
@@ -65,7 +65,7 @@ The Grok engine asks a model with built-in web search to write the answer, then 
 
 ## Source chain
 
-The ordered list of configured providers: `tavily, exa, tinyfish, firecrawl, brave` by default, or exactly `LLM_SEARCH_SOURCE_PROVIDERS` when set. It serves search fallback in both engines and generic `web_fetch`. The first provider with usable output wins. Providers that cannot honor a strict filter are skipped instead of silently violating it. One deadline covers the whole walk, so a hanging provider stops the walk instead of giving every later provider a fresh full timeout.
+The ordered list of configured providers: `tavily, exa, tinyfish, firecrawl, brave, keenable` by default, or exactly `LLM_SEARCH_SOURCE_PROVIDERS` when set. It serves search fallback in both engines and generic `web_fetch`. The first provider with usable output wins. Providers that cannot honor a strict filter are skipped instead of silently violating it. One deadline covers the whole walk, so a hanging provider stops the walk instead of giving every later provider a fresh full timeout.
 
 `web_map` and `web_crawl` are not chain positions: they use Tavily whenever `TAVILY_API_KEY` is configured, even when the chain leaves Tavily out.
 

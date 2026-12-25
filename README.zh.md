@@ -4,8 +4,8 @@
 
 用 Rust 寫的網路搜尋與網頁抓取 MCP Server，專為 AI coding agent（Claude Code、Codex 等）設計。
 
-- **聰明的搜尋路由**：依照查詢模式自動在 Brave 與 Tavily 之間切換——一般快速查詢、深度讀內文、交叉驗證，或是產出完整研究報告都可以。兩家都掛掉時會依序備援到 Exa、TinyFish、Firecrawl；想切回 Grok 直接幫你整理答案，也只要改一個環境變數。
-- **免 Key 專屬解析 + 多層備援抓網頁**：GitHub（issue / PR / release）、StackExchange、arXiv、Wikipedia 內建專門解析器，完全不需要 API Key。其他一般網頁則依序走 Tavily → Exa → TinyFish → Firecrawl，誰先抓到內容就回傳誰。
+- **聰明的搜尋路由**：依照查詢模式自動在 Brave 與 Tavily 之間切換——一般快速查詢、深度讀內文、交叉驗證，或是產出完整研究報告都可以。兩家都掛掉時會依序備援到 Exa、TinyFish、Firecrawl、Keenable；想切回 Grok 直接幫你整理答案，也只要改一個環境變數。
+- **免 Key 專屬解析 + 多層備援抓網頁**：GitHub（issue / PR / release）、StackExchange、arXiv、Wikipedia 內建專門解析器，完全不需要 API Key。其他一般網頁則依序走 Tavily → Exa → TinyFish → Firecrawl → Keenable，誰先抓到內容就回傳誰。
 - **來源可追溯、金鑰不外洩**：每筆搜尋結果都附 `source_log` 編號（`src_001` 等），抓取的網頁會帶 SHA-256 `content_hash` 與 `extracted_at` 時間戳；動用到備援服務時會在 `fallbacks` 與 `notice` 明確告知；所有回傳內容與錯誤訊息都會自動遮蔽 API Key。
 
 本專案 fork 自 [GrokSearch-rs](https://github.com/Episkey-G/GrokSearch-rs)，並參考 [deepseek-harness-web-search-plugin](https://github.com/cloveric/deepseek-harness-web-search-plugin) 的搜尋路由與來源追蹤設計重新以 Rust 實作。詳見[致謝](#致謝)。
@@ -53,7 +53,7 @@ BRAVE_API_KEY = ""
 TAVILY_API_KEY = ""
 ```
 
-> 只要填 `BRAVE_API_KEY`、`TAVILY_API_KEY`、`EXA_API_KEY`、`TINYFISH_API_KEY`、`FIRECRAWL_API_KEY` **其中一把**就能開始用 `web_search`。Brave 與 Tavily 兩把都填才能發揮完整的路由模式；另外 `web_map`、`web_crawl` 與 `mode=research` 需要 Tavily Key。
+> 只要填 `BRAVE_API_KEY`、`TAVILY_API_KEY`、`EXA_API_KEY`、`TINYFISH_API_KEY`、`FIRECRAWL_API_KEY`、`KEENABLE_API_KEY` **其中一把**就能開始用 `web_search`。Brave 與 Tavily 兩把都填才能發揮完整的路由模式；另外 `web_map`、`web_crawl` 與 `mode=research` 需要 Tavily Key。
 
 ---
 
@@ -80,18 +80,18 @@ TAVILY_API_KEY = ""
 | `verify` | 同時查詢 Brave 與 Tavily，合併結果並去重 | 查證重要或有爭議的說法（兩家都會扣額度） |
 | `research` | 呼叫 Tavily Research 產出多來源、附引用的研究報告（不限引擎，有 Tavily Key 就能用） | 使用者明確要求做深入研究報告時 |
 
-如果 Brave 與 Tavily 都失敗，會依序退回使用 **Exa → TinyFish → Firecrawl**。以上是 `quick` / `deep` 的預設順序，可以用 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` 調整（見[搜尋引擎](#搜尋引擎)）；`provider_status` 會顯示實際使用的順序。
+如果 Brave 與 Tavily 都失敗，會依序退回使用 **Exa → TinyFish → Firecrawl → Keenable**。以上是 `quick` / `deep` 的預設順序，可以用 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` 調整（見[搜尋引擎](#搜尋引擎)）；`provider_status` 會顯示實際使用的順序。
 
 幾個使用上值得注意的細節：
-- **`objective`（必填）**：這次搜尋的目的——哪些文件該排前面、哪些要排除、要從中取得哪些事實。內容會原樣傳給 Exa（上限 4,096 字元），其他服務會忽略。舊版用戶端沒帶這個欄位時仍可正常搜尋。
-- **時間篩選**：`recency_days`、`time_range`、`start_date` / `end_date` 三選一，在 Brave、Tavily 與 Exa 上都是嚴格的日期過濾。TinyFish 只支援起始日期，因此有帶 `end_date` 時會自動跳過 TinyFish。
+- **`objective`（必填）**：這次搜尋的目的——哪些文件該排前面、哪些要排除、要從中取得哪些事實。內容會原樣傳給 Exa（上限 4,096 字元），也會傳給 Keenable（超過 1,000 字元會截短並附警告），其他服務會忽略。舊版用戶端沒帶這個欄位時仍可正常搜尋。
+- **時間篩選**：`recency_days`、`time_range`、`start_date` / `end_date` 三選一，在 Brave、Tavily、Exa 與 Keenable 上都是嚴格的日期過濾。TinyFish 只支援起始日期，因此有帶 `end_date` 時會自動跳過 TinyFish。
 - **Tavily 專屬參數**：像 `topic`、`search_depth`、`chunks_per_source`、`include_answer`、`include_raw_content`、`include_images`、`include_domains_mode` 這些參數，只在實際由 Tavily 回應時才會生效（`deep`、`verify` 或備援時）；其他情況會被忽略並在 `warnings` 裡註明。
 - **耗時較長的研究報告（`mode=research`）**：預設會等待報告完成（`mini` 上限 300 秒、`pro` / `auto` 上限 900 秒，可用 `LLM_SEARCH_RESEARCH_MAX_WAIT_SECONDS` 調整）。超時未完成時會先回傳 `research_id` 與目前進度，之後帶著該 `research_id` 再呼叫一次即可接著等。支援 `research_model`、`output_schema`、`citation_format`、`output_length`；另外研究模式下的 `include_domains` 是「優先參考」（上限 20 個網域），不是硬性過濾。
 
 ### `web_fetch` 抓取流程
 
 1. **內建專屬解析器（免 API Key）**：GitHub（issue / PR / release）、StackExchange、arXiv、Wikipedia 會直接解析成結構化 Markdown。
-2. **一般網頁**：依序走 **Tavily Extract → Exa → TinyFish → Firecrawl**，第一個抓到有效內容的直接回傳。如果 Tavily 預設深度抓回來是空的（常見於純 JS 渲染的網頁），會自動改用 `advanced` 再試一次。
+2. **一般網頁**：依序走 **Tavily Extract → Exa → TinyFish → Firecrawl → Keenable**，第一個抓到有效內容的直接回傳。如果 Tavily 預設深度抓回來是空的（常見於純 JS 渲染的網頁），會自動改用 `advanced` 再試一次。
 3. **批次抓取（`urls`）**：當 Tavily 排在第一順位時，所有非專屬解析的網址會合併成一次 Tavily 批次請求；Tavily 沒抓到的網址再逐一交給後面的備援服務處理，原本失敗的原因也會保留在 `failed` 欄位中。
 4. Brave 僅提供搜尋功能，不參與 `web_fetch`。
 
@@ -104,8 +104,8 @@ TAVILY_API_KEY = ""
 | 環境變數 | 預設值 | 說明 |
 |---|---|---|
 | `LLM_SEARCH_PROVIDER` | `brave` | `web_search` 使用的引擎。`brave` 為 Brave / Tavily 路由；`grok` 為 Grok 直接寫答案加來源（此模式下會忽略 `mode`）。填錯值會發出警告並退回 `brave`。 |
-| `LLM_SEARCH_QUICK_ORDER` | `brave, tavily, exa, tinyfish, firecrawl` | `mode=quick` 的服務順序，可寫 `a,b,c` 或 `[a, b, c]`。列出的服務照清單排在前面，沒列到的照預設順序接在後面。 |
-| `LLM_SEARCH_DEEP_ORDER` | `tavily, brave, exa, tinyfish, firecrawl` | `mode=deep` 的服務順序，規則同上。 |
+| `LLM_SEARCH_QUICK_ORDER` | `brave, tavily, exa, tinyfish, firecrawl, keenable` | `mode=quick` 的服務順序，可寫 `a,b,c` 或 `[a, b, c]`。列出的服務照清單排在前面，沒列到的照預設順序接在後面。 |
+| `LLM_SEARCH_DEEP_ORDER` | `tavily, brave, exa, tinyfish, firecrawl, keenable` | `mode=deep` 的服務順序，規則同上。 |
 | `BRAVE_API_KEY` | — | Brave Search API Key（也接受 `BRAVE_SEARCH_API_KEY`）。 |
 | `BRAVE_API_URL` | `https://api.search.brave.com` | Brave API 網址。 |
 | `BRAVE_ENABLED` | `true` | 設為 `false` 可停用 Brave。 |
@@ -117,10 +117,11 @@ TAVILY_API_KEY = ""
 | 環境變數 | 說明 |
 |---|---|
 | `EXA_API_KEY` | Exa — 語意搜尋（支援原生日期與網域篩選）及網頁抓取。 |
+| `KEENABLE_API_KEY` | Keenable — 語意搜尋（支援原生日期與網域篩選）及網頁抓取。 |
 | `TINYFISH_API_KEY` | TinyFish — 搜尋與可執行 JavaScript 的網頁抓取。 |
 | `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL` | Firecrawl — 搜尋與抓網頁的最後一層備援。 |
 | `GITHUB_TOKEN` | 提高內建 GitHub 解析器的 API 額度，並允許讀取私有 repo。 |
-| `LLM_SEARCH_SOURCE_PROVIDERS` | 要使用的服務，兩種引擎都會讀，可寫 `a,b,c` 或 `[a, b, c]`（預設：所有已設定的服務，依 `tavily, exa, tinyfish, firecrawl, brave` 排序）。引擎 `brave`：沒列出的服務不會用到，清單也決定 Brave、Tavily 之後的備援順序（整個模式的順序用 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` 調整）。引擎 `grok`：決定補充來源的順序。 |
+| `LLM_SEARCH_SOURCE_PROVIDERS` | 要使用的服務，兩種引擎都會讀，可寫 `a,b,c` 或 `[a, b, c]`（預設：所有已設定的服務，依 `tavily, exa, tinyfish, firecrawl, brave, keenable` 排序）。引擎 `brave`：沒列出的服務不會用到，清單也決定 Brave、Tavily 之後的備援順序（整個模式的順序用 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` 調整）。引擎 `grok`：決定補充來源的順序。 |
 
 ### Grok 引擎（僅在 `LLM_SEARCH_PROVIDER=grok` 時需要）
 
@@ -173,7 +174,7 @@ LLM_SEARCH_BIND=127.0.0.1:8080 target/release-http/llm-search --http
 ```
 
 伺服器本身不儲存任何 API Key，改由每個請求透過 HTTP Header 自帶：
-`X-Brave-Api-Key`、`X-Tavily-Api-Key`、`X-Exa-Api-Key`、`X-Tinyfish-Api-Key`、`X-Firecrawl-Api-Key`、`X-Grok-Api-Key`、`X-GitHub-Token`。
+`X-Brave-Api-Key`、`X-Tavily-Api-Key`、`X-Exa-Api-Key`、`X-Tinyfish-Api-Key`、`X-Firecrawl-Api-Key`、`X-Keenable-Api-Key`、`X-Grok-Api-Key`、`X-GitHub-Token`。
 
 正式環境請在前方加上 TLS reverse proxy（repo 內已附 `Caddyfile` 與 `docker-compose.yml` 範例）。
 

@@ -21,6 +21,7 @@ use crate::providers::brave::BraveProvider;
 use crate::providers::exa::ExaProvider;
 use crate::providers::firecrawl::FirecrawlProvider;
 use crate::providers::grok::GrokResponsesProvider;
+use crate::providers::keenable::KeenableProvider;
 use crate::providers::tavily::TavilyProvider;
 use crate::providers::tinyfish::TinyfishProvider;
 
@@ -317,6 +318,51 @@ impl SourceProvider for ExaProvider {
     }
 }
 
+#[async_trait]
+impl SourceProvider for KeenableProvider {
+    async fn search_sources(
+        &self,
+        query: &str,
+        max_results: usize,
+        filters: &SearchFilters,
+    ) -> Result<Vec<Source>> {
+        self.search(query, None, max_results, filters).await
+    }
+
+    async fn search_detailed(
+        &self,
+        query: &str,
+        max_results: usize,
+        filters: &SearchFilters,
+        options: &SearchOptions,
+    ) -> Result<DetailedSearch> {
+        Ok(DetailedSearch {
+            sources: self
+                .search(query, options.objective.as_deref(), max_results, filters)
+                .await?,
+            ..DetailedSearch::default()
+        })
+    }
+
+    async fn fetch(&self, url: &str) -> Result<FetchedPage> {
+        KeenableProvider::fetch(self, url).await
+    }
+
+    async fn fetch_batch(
+        &self,
+        urls: &[String],
+        _options: &FetchOptions,
+        _deadline: tokio::time::Instant,
+    ) -> Option<Result<crate::model::source::BatchFetch>> {
+        Some(KeenableProvider::fetch_batch(self, urls).await)
+    }
+
+    async fn map(&self, url: &str, max_results: usize) -> Result<Vec<Source>> {
+        self.search(url, None, max_results, &SearchFilters::default())
+            .await
+    }
+}
+
 /// Static description of one known source provider: how it is configured, how
 /// its absence is reported, and which request shapes it can honor. The
 /// service's source chain (`SourceSlot` list) is built from these at
@@ -446,6 +492,20 @@ const BRAVE_SPEC: ProviderSpec = ProviderSpec {
     core: false,
 };
 
+const KEENABLE_SPEC: ProviderSpec = ProviderSpec {
+    name: "keenable",
+    display: "Keenable",
+    enable_var: "KEENABLE_ENABLED",
+    key_var: "KEENABLE_API_KEY",
+    header: "x-keenable-api-key",
+    supports_filters: true,
+    supports_end_date: true,
+    honors_hints: false,
+    supports_map: false,
+    supports_fetch: true,
+    core: false,
+};
+
 /// Canonical chain order. Tavily's RAG-tuned results keep the primary slot;
 /// Exa (semantic search, native filter support) outranks the keyword engines
 /// among the newcomers; TinyFish is the free keyword/fetch tier; Firecrawl
@@ -453,13 +513,15 @@ const BRAVE_SPEC: ProviderSpec = ProviderSpec {
 /// because its search cannot honor filters. Brave sits last so Grok mode's
 /// enrichment/fallback behaves exactly as before unless every other provider
 /// came up empty; router mode (`LLM_SEARCH_PROVIDER=brave`) sets its own
-/// order. `LLM_SEARCH_SOURCE_PROVIDERS` overrides this order entirely.
-const CANONICAL_SOURCE_ORDER: [&ProviderSpec; 5] = [
+/// order. Keenable joined later and is appended, so adding its key changes no
+/// existing order. `LLM_SEARCH_SOURCE_PROVIDERS` overrides this order entirely.
+const CANONICAL_SOURCE_ORDER: [&ProviderSpec; 6] = [
     &TAVILY_SPEC,
     &EXA_SPEC,
     &TINYFISH_SPEC,
     &FIRECRAWL_SPEC,
     &BRAVE_SPEC,
+    &KEENABLE_SPEC,
 ];
 
 /// One instantiated provider in the source chain.
@@ -543,6 +605,17 @@ fn instantiate_source(
                     key,
                 )) as Arc<dyn SourceProvider>
             }),
+        "keenable" => config
+            .keenable_enabled
+            .then(|| config.keenable_api_key.clone())
+            .flatten()
+            .map(|key| {
+                Arc::new(KeenableProvider::with_client(
+                    http.clone(),
+                    config.keenable_api_url.clone(),
+                    key,
+                )) as Arc<dyn SourceProvider>
+            }),
         _ => None,
     }
 }
@@ -554,6 +627,7 @@ fn provider_enabled(spec: &ProviderSpec, config: &Config) -> bool {
         "tinyfish" => config.tinyfish_enabled,
         "firecrawl" => config.firecrawl_enabled,
         "brave" => config.brave_enabled,
+        "keenable" => config.keenable_enabled,
         _ => false,
     }
 }
@@ -566,6 +640,7 @@ fn provider_key_set(spec: &ProviderSpec, config: &Config) -> bool {
         "tinyfish" => config.tinyfish_api_key.is_some(),
         "firecrawl" => config.firecrawl_api_key.is_some(),
         "brave" => config.brave_api_key.is_some(),
+        "keenable" => config.keenable_api_key.is_some(),
         _ => false,
     }
 }
@@ -592,7 +667,7 @@ pub fn validate_source_providers(config: &Config) -> Result<()> {
         for name in names {
             if !CANONICAL_SOURCE_ORDER.iter().any(|spec| spec.name == name) {
                 return Err(GrokSearchError::InvalidParams(format!(
-                    "unknown source provider \"{name}\" in {var} (valid: tavily, exa, tinyfish, firecrawl, brave)"
+                    "unknown source provider \"{name}\" in {var} (valid: tavily, exa, tinyfish, firecrawl, brave, keenable)"
                 )));
             }
         }
@@ -1322,7 +1397,7 @@ impl SearchService {
             .collect();
         if brave.is_none() && tavily.is_none() && rest.is_empty() {
             return Err(GrokSearchError::MissingConfig(
-                "BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY or FIRECRAWL_API_KEY (web_search has no search provider configured)",
+                "BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY, FIRECRAWL_API_KEY or KEENABLE_API_KEY (web_search has no search provider configured)",
             ));
         }
 
@@ -1419,6 +1494,11 @@ impl SearchService {
             &input.tavily,
             &router_options_for("tavily", mode, &input.hints, &input.tavily),
         ));
+        if served_names.contains(&"keenable") {
+            warnings.extend(crate::providers::keenable::objective_warning(
+                input.objective.as_deref(),
+            ));
+        }
         let DetailedSearch {
             answer,
             sources,
@@ -2461,19 +2541,20 @@ impl SearchService {
     }
 
     /// [`doctor`](Self::doctor) limited to one provider (`brave`, `tavily`,
-    /// `exa`, `tinyfish`, `firecrawl`, `grok`) or `all`. Providers outside the
+    /// `exa`, `tinyfish`, `firecrawl`, `keenable`, `grok`) or `all`. Providers outside the
     /// scope are reported with status `not_checked` and make no request.
     pub async fn doctor_scoped(&self, scope: Option<&str>) -> Result<serde_json::Value> {
         use crate::config::Transport;
         let scope = scope.map(|s| s.trim().to_ascii_lowercase());
         let scope = match scope.as_deref() {
             None | Some("") | Some("all") => None,
-            Some(name @ ("brave" | "tavily" | "exa" | "tinyfish" | "firecrawl" | "grok")) => {
-                Some(name.to_string())
-            }
+            Some(
+                name @ ("brave" | "tavily" | "exa" | "tinyfish" | "firecrawl" | "keenable"
+                | "grok"),
+            ) => Some(name.to_string()),
             Some(other) => {
                 return Err(GrokSearchError::InvalidParams(format!(
-                    "doctor.provider must be one of all, brave, tavily, exa, tinyfish, firecrawl, grok; got \"{other}\""
+                    "doctor.provider must be one of all, brave, tavily, exa, tinyfish, firecrawl, keenable, grok; got \"{other}\""
                 )))
             }
         };
@@ -2484,7 +2565,14 @@ impl SearchService {
             Probe::not_checked()
         };
         let mut chain_probes = std::collections::HashMap::new();
-        for name in ["brave", "tavily", "exa", "tinyfish", "firecrawl"] {
+        for name in [
+            "brave",
+            "tavily",
+            "exa",
+            "tinyfish",
+            "firecrawl",
+            "keenable",
+        ] {
             let probe = if in_scope(name) {
                 self.probe_chain_source(name).await
             } else {
@@ -2497,6 +2585,7 @@ impl SearchService {
         let exa_probe = chain_probes.remove("exa").expect("probed");
         let tinyfish_probe = chain_probes.remove("tinyfish").expect("probed");
         let firecrawl_probe = chain_probes.remove("firecrawl").expect("probed");
+        let keenable_probe = chain_probes.remove("keenable").expect("probed");
         let source_chain: Vec<&str> = self
             .source_slots
             .iter()
@@ -2576,6 +2665,13 @@ impl SearchService {
                 "status": firecrawl_probe.status(),
                 "detail": firecrawl_probe.detail,
             },
+            "keenable": {
+                "api_url": self.config.keenable_api_url,
+                "enabled": self.config.keenable_enabled,
+                "reachable": keenable_probe.ok,
+                "status": keenable_probe.status(),
+                "detail": keenable_probe.detail,
+            },
             "source_chain": source_chain,
             // Whether the config file was read at all, and why not when it was
             // not. Without this a rejected file is indistinguishable from an
@@ -2650,6 +2746,7 @@ impl SearchService {
                 "exa": provider(&EXA_SPEC),
                 "tinyfish": provider(&TINYFISH_SPEC),
                 "firecrawl": provider(&FIRECRAWL_SPEC),
+                "keenable": provider(&KEENABLE_SPEC),
                 "grok": {
                     "configured": self.ai.is_some(),
                     "transport": match self.config.transport {
@@ -2956,7 +3053,7 @@ fn fallback_remediation(notes: &[SourceNote]) -> String {
         // before asking for a remediation. Raising the budget would not
         // instantiate a switched-off provider, so it is not offered here.
         parts.push(
-            "A source provider is switched off; enable it (TAVILY_ENABLED / EXA_ENABLED / TINYFISH_ENABLED / FIRECRAWL_ENABLED).",
+            "A source provider is switched off; enable it (TAVILY_ENABLED / EXA_ENABLED / TINYFISH_ENABLED / FIRECRAWL_ENABLED / KEENABLE_ENABLED).",
         );
     }
     if has(NoteKind::Broken) {
@@ -3079,6 +3176,8 @@ mod chain_tests {
             ("EXA_API_KEY", "e"),
             ("TINYFISH_API_KEY", "f"),
             ("FIRECRAWL_API_KEY", "c"),
+            ("BRAVE_API_KEY", "b"),
+            ("KEENABLE_API_KEY", "k"),
         ]);
         let slots = build_source_slots(&config, &http()).expect("slots");
         assert_eq!(
@@ -3087,7 +3186,9 @@ mod chain_tests {
                 "active:tavily",
                 "active:exa",
                 "active:tinyfish",
-                "active:firecrawl"
+                "active:firecrawl",
+                "active:brave",
+                "active:keenable"
             ]
         );
     }
@@ -4288,7 +4389,7 @@ fn source_type_label(kind: &crate::sources::SourceType) -> Option<String> {
 /// The keys that make a generic fetch possible at all. Named from one place so
 /// the `web_fetch` error and the inline-enrichment note cannot drift apart.
 const SOURCE_PROVIDER_KEYS: &str =
-    "TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY or FIRECRAWL_API_KEY";
+    "TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY, FIRECRAWL_API_KEY or KEENABLE_API_KEY";
 
 /// Why an ordinary URL could not be enriched.
 ///
@@ -5268,6 +5369,7 @@ mod enrich_tests {
             "EXA_API_KEY",
             "TINYFISH_API_KEY",
             "FIRECRAWL_API_KEY",
+            "KEENABLE_API_KEY",
         ] {
             assert!(
                 fetch_error.contains(key),
@@ -5425,7 +5527,7 @@ mod enrich_tests {
             matches!(
                 err,
                 GrokSearchError::MissingConfig(
-                    "TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY or FIRECRAWL_API_KEY"
+                    "TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY, FIRECRAWL_API_KEY or KEENABLE_API_KEY"
                 )
             ),
             "expected MissingConfig, got: {err:?}"
@@ -6814,7 +6916,7 @@ mod router_tests {
         let svc = router_service(vec![]);
         let err = svc.web_search(input(None)).await.expect_err("must fail");
         assert!(matches!(err, GrokSearchError::MissingConfig(_)), "{err}");
-        // Any one search-capable provider is enough, so the message names all five.
+        // Any one search-capable provider is enough, so the message names them all.
         let message = err.to_string();
         for key in [
             "BRAVE_API_KEY",
@@ -6822,9 +6924,43 @@ mod router_tests {
             "EXA_API_KEY",
             "TINYFISH_API_KEY",
             "FIRECRAWL_API_KEY",
+            "KEENABLE_API_KEY",
         ] {
             assert!(message.contains(key), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn long_objective_is_reported_only_when_keenable_serves() {
+        let long = "x".repeat(1_001);
+        for (spec, name, warns) in [
+            (&KEENABLE_SPEC, "keenable", true),
+            (&EXA_SPEC, "exa", false),
+        ] {
+            let provider = Scripted::ok(name, vec!["https://a.example/"]);
+            let svc = router_service(vec![(spec, provider)]);
+            let mut request = input(None);
+            request.objective = Some(long.clone());
+            let out = svc.web_search(request).await.expect("search");
+            assert_eq!(out.search_provider, name);
+            assert_eq!(!out.warnings.is_empty(), warns, "{:?}", out.warnings);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_keenable_falls_back_and_is_disclosed() {
+        let keenable = Scripted::failing("keenable", "Keenable returned HTTP 402 Payment Required");
+        let brave = Scripted::ok("brave", vec!["https://a.example/"]);
+        let svc = router_service_with(
+            &[("LLM_SEARCH_QUICK_ORDER", "keenable")],
+            vec![(&BRAVE_SPEC, brave), (&KEENABLE_SPEC, keenable)],
+        );
+
+        let out = svc.web_search(input(None)).await.expect("search");
+
+        assert_eq!(out.search_provider, "brave");
+        assert_eq!(out.fallbacks[0].provider, "keenable");
+        assert!(out.fallbacks[0].error.contains("402"));
     }
 
     #[tokio::test]

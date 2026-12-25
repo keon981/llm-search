@@ -4,7 +4,8 @@
 //! `POST /mcp` endpoint, but multi-tenant: the server process holds **no**
 //! credentials. Each request carries the caller's own API keys in headers
 //! (`X-Grok-Api-Key` / `X-Tavily-Api-Key` / `X-Firecrawl-Api-Key` /
-//! `X-Tinyfish-Api-Key` / `X-Exa-Api-Key` / `X-GitHub-Token`); a
+//! `X-Tinyfish-Api-Key` / `X-Exa-Api-Key` / `X-Keenable-Api-Key` /
+//! `X-GitHub-Token`); a
 //! fully-credentialed [`SearchService`] is built per
 //! request via [`SearchService::for_request`], reusing one shared HTTP client
 //! and one process-wide source cache (so `get_sources` continuation still
@@ -62,6 +63,7 @@ const SECRET_ENV_KEYS: &[&str] = &[
     "FIRECRAWL_API_KEY",
     "TINYFISH_API_KEY",
     "EXA_API_KEY",
+    "KEENABLE_API_KEY",
     "GITHUB_TOKEN",
     // Not a secret: stripped so the remote server keeps serving the Responses
     // protocol only (chat completions is a stdio-only option).
@@ -79,6 +81,7 @@ const HEADER_TO_ENV: &[(&str, &str)] = &[
     ("x-firecrawl-api-key", "FIRECRAWL_API_KEY"),
     ("x-tinyfish-api-key", "TINYFISH_API_KEY"),
     ("x-exa-api-key", "EXA_API_KEY"),
+    ("x-keenable-api-key", "KEENABLE_API_KEY"),
     ("x-github-token", "GITHUB_TOKEN"),
     // Non-secret: lets a caller pick the Grok model per request (pairs with
     // X-Grok-Base-Url, since model names are gateway-specific). Absent header
@@ -720,6 +723,21 @@ mod tests {
         assert_eq!(default_cfg.grok_model, "grok-4-1-fast-reasoning");
         // The server's disk is not the caller's: crawl results stay inline.
         assert!(!cfg.write_crawl_files);
+    }
+
+    #[test]
+    fn keenable_key_comes_from_the_header_and_never_from_the_server() {
+        let server_env =
+            HashMap::from([("KEENABLE_API_KEY".to_string(), "keen-server".to_string())]);
+        let base_env = strip_secrets(server_env);
+        let without_header = request_config(&base_env, &headers(&[]), None);
+        assert_eq!(without_header.keenable_api_key, None);
+        let caller = request_config(
+            &base_env,
+            &headers(&[("X-Keenable-Api-Key", "keen-caller")]),
+            None,
+        );
+        assert_eq!(caller.keenable_api_key.as_deref(), Some("keen-caller"));
     }
 
     #[test]

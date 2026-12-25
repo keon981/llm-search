@@ -728,3 +728,37 @@ fn secret_values_split_rotation_lists_and_skip_short_values() {
     assert!(secrets.contains(&"tvly-bbbbbbbb".to_string()));
     assert!(!secrets.iter().any(|s| s == "short"));
 }
+
+#[test]
+fn keenable_reads_env_and_config_file_and_stays_masked() {
+    let default = Config::from_env_map([("KEENABLE_API_KEY", "  ")]);
+    assert_eq!(default.keenable_api_key, None);
+    assert_eq!(default.keenable_api_url, "https://api.keenable.ai");
+    assert!(default.keenable_enabled);
+
+    let cfg = Config::from_env_map([
+        ("KEENABLE_API_KEY", "keenable-secret-value"),
+        ("KEENABLE_API_URL", "https://keenable.proxy.example/"),
+        ("KEENABLE_ENABLED", "false"),
+    ]);
+    assert_eq!(cfg.keenable_api_url, "https://keenable.proxy.example");
+    assert!(!cfg.keenable_enabled);
+    assert!(cfg
+        .secret_values()
+        .contains(&"keenable-secret-value".to_string()));
+    for text in [cfg.redacted_diagnostics(), format!("{cfg:?}")] {
+        assert!(!text.contains("keenable-secret-value"), "{text}");
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "keenable_api_key = \"keenable-file\"\nkeenable_enabled = false\n",
+    )
+    .unwrap();
+    let cfg = Config::load_from([("LLM_SEARCH_CONFIG", path.to_str().unwrap())]);
+    assert_eq!(cfg.config_file_state, ConfigFileState::Loaded);
+    assert_eq!(cfg.keenable_api_key.as_deref(), Some("keenable-file"));
+    assert!(!cfg.keenable_enabled);
+}

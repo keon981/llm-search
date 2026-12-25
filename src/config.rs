@@ -65,6 +65,9 @@ pub struct Config {
     pub exa_api_url: String,
     pub exa_api_key: Option<String>,
     pub exa_enabled: bool,
+    pub keenable_api_url: String,
+    pub keenable_api_key: Option<String>,
+    pub keenable_enabled: bool,
     /// Explicit source-provider chain order (lowercased names). Empty means
     /// "use the built-in canonical order over whatever is configured".
     pub source_providers: Vec<String>,
@@ -182,6 +185,9 @@ impl std::fmt::Debug for Config {
             .field("exa_api_url", &self.exa_api_url)
             .field("exa_api_key", &mask(&self.exa_api_key))
             .field("exa_enabled", &self.exa_enabled)
+            .field("keenable_api_url", &self.keenable_api_url)
+            .field("keenable_api_key", &mask(&self.keenable_api_key))
+            .field("keenable_enabled", &self.keenable_enabled)
             .field("source_providers", &self.source_providers)
             .field("quick_order", &self.quick_order)
             .field("deep_order", &self.deep_order)
@@ -236,6 +242,9 @@ struct ConfigFile {
     exa_api_url: Option<String>,
     exa_api_key: Option<String>,
     exa_enabled: Option<bool>,
+    keenable_api_url: Option<String>,
+    keenable_api_key: Option<String>,
+    keenable_enabled: Option<bool>,
     source_providers: Option<Vec<String>>,
     quick_order: Option<Vec<String>>,
     deep_order: Option<Vec<String>>,
@@ -302,6 +311,12 @@ impl ConfigFile {
         insert("EXA_API_URL", self.exa_api_url);
         insert("EXA_API_KEY", self.exa_api_key);
         insert("EXA_ENABLED", self.exa_enabled.map(|b| b.to_string()));
+        insert("KEENABLE_API_URL", self.keenable_api_url);
+        insert("KEENABLE_API_KEY", self.keenable_api_key);
+        insert(
+            "KEENABLE_ENABLED",
+            self.keenable_enabled.map(|b| b.to_string()),
+        );
         insert(
             "LLM_SEARCH_SOURCE_PROVIDERS",
             self.source_providers.map(|list| list.join(",")),
@@ -495,6 +510,16 @@ impl Config {
                 .cloned()
                 .filter(|value| !value.trim().is_empty()),
             exa_enabled: bool_value(&map, "EXA_ENABLED", true),
+            keenable_api_url: normalize_plain_base(&get(
+                &map,
+                "KEENABLE_API_URL",
+                "https://api.keenable.ai",
+            )),
+            keenable_api_key: map
+                .get("KEENABLE_API_KEY")
+                .cloned()
+                .filter(|value| !value.trim().is_empty()),
+            keenable_enabled: bool_value(&map, "KEENABLE_ENABLED", true),
             source_providers: name_list(&map, "LLM_SEARCH_SOURCE_PROVIDERS"),
             quick_order: name_list(&map, "LLM_SEARCH_QUICK_ORDER"),
             deep_order: name_list(&map, "LLM_SEARCH_DEEP_ORDER"),
@@ -552,6 +577,7 @@ impl Config {
             &self.firecrawl_api_key,
             &self.tinyfish_api_key,
             &self.exa_api_key,
+            &self.keenable_api_key,
             &self.github_token,
         ]
         .into_iter()
@@ -569,7 +595,7 @@ impl Config {
 
     pub fn redacted_diagnostics(&self) -> String {
         format!(
-            "search_engine={} brave_api_key={} grok_api_url={} grok_api_key={} grok_auth_mode={:?} grok_auth_file={} grok_model={} web_search_enabled={} x_search_enabled={} tavily_api_key={} firecrawl_api_key={} tinyfish_api_key={} exa_api_key={} default_extra_sources={} fallback_sources={} timeout_seconds={} github_token={}",
+            "search_engine={} brave_api_key={} grok_api_url={} grok_api_key={} grok_auth_mode={:?} grok_auth_file={} grok_model={} web_search_enabled={} x_search_enabled={} tavily_api_key={} firecrawl_api_key={} tinyfish_api_key={} exa_api_key={} keenable_api_key={} default_extra_sources={} fallback_sources={} timeout_seconds={} github_token={}",
             self.search_engine.as_str(),
             redact(self.brave_api_key.as_deref()),
             self.grok_api_url,
@@ -586,6 +612,7 @@ impl Config {
             redact(self.firecrawl_api_key.as_deref()),
             redact(self.tinyfish_api_key.as_deref()),
             redact(self.exa_api_key.as_deref()),
+            redact(self.keenable_api_key.as_deref()),
             self.default_extra_sources,
             self.fallback_sources,
             self.timeout.as_secs(),
@@ -724,11 +751,12 @@ pub const CONFIG_TEMPLATE: &str = r#"# llm-search global configuration (GrokSear
 # firecrawl_api_key  = "fc-..."       # Optional fetch fallback   https://firecrawl.dev
 # tinyfish_api_key   = "tf-..."       # Optional free search/fetch  https://tinyfish.ai
 # exa_api_key        = "exa-..."      # Optional semantic search    https://exa.ai
-# source_providers   = ["tavily", "exa", "tinyfish", "firecrawl", "brave"]
+# keenable_api_key   = "keen_..."     # Optional semantic search    https://keenable.ai
+# source_providers   = ["tavily", "exa", "tinyfish", "firecrawl", "brave", "keenable"]
 #                                     # explicit chain order; omit for the
 #                                     # built-in order over configured providers
-# quick_order        = ["brave", "tavily", "exa", "tinyfish", "firecrawl"]
-# deep_order         = ["tavily", "brave", "exa", "tinyfish", "firecrawl"]
+# quick_order        = ["brave", "tavily", "exa", "tinyfish", "firecrawl", "keenable"]
+# deep_order         = ["tavily", "brave", "exa", "tinyfish", "firecrawl", "keenable"]
 #                                     # web_search mode order (default shown);
 #                                     # unlisted providers follow in default order
 
@@ -739,6 +767,7 @@ pub const CONFIG_TEMPLATE: &str = r#"# llm-search global configuration (GrokSear
 # tinyfish_search_api_url = "https://api.search.tinyfish.ai"
 # tinyfish_fetch_api_url  = "https://api.fetch.tinyfish.ai"
 # exa_api_url             = "https://api.exa.ai"
+# keenable_api_url        = "https://api.keenable.ai"
 
 # ── Feature toggles ───────────────────────────────────────────
 # web_search_enabled = true
@@ -746,6 +775,7 @@ pub const CONFIG_TEMPLATE: &str = r#"# llm-search global configuration (GrokSear
 # firecrawl_enabled  = true
 # tinyfish_enabled   = true
 # exa_enabled        = true
+# keenable_enabled   = true
 
 # ── Behavior tuning ───────────────────────────────────────────
 # default_extra_sources = 3

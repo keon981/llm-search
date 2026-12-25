@@ -86,7 +86,7 @@ pub struct SearchOptions {
     pub include_raw_content: bool,
     /// Per-result cap on inline page text; 0 means no cap.
     pub raw_content_max_chars: usize,
-    /// Goal behind the query (Exa `objective`). Not a [`SearchHints`] field:
+    /// Goal behind the query (Exa and Keenable `objective`). Not a [`SearchHints`] field:
     /// callers send it on every search, so ignoring it is not worth a warning.
     pub objective: Option<String>,
     /// Ranking hints shared across providers (Brave and Tavily map them).

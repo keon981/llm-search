@@ -434,25 +434,25 @@ fn tools_list() -> Value {
                         "extra_sources": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "Engine `grok` only: supplemental source count, served by the configured source chain (default order: Tavily, then Exa, TinyFish, Firecrawl, Brave — first provider with results wins; LLM_SEARCH_SOURCE_PROVIDERS overrides). If omitted, GROK_SEARCH_EXTRA_SOURCES is used. Use max_results with engine `brave`."
+                            "description": "Engine `grok` only: supplemental source count, served by the configured source chain (default order: Tavily, then Exa, TinyFish, Firecrawl, Brave, Keenable — first provider with results wins; LLM_SEARCH_SOURCE_PROVIDERS overrides). If omitted, GROK_SEARCH_EXTRA_SOURCES is used. Use max_results with engine `brave`."
                         },
                         "recency_days": {
                             "type": "integer",
                             "minimum": 1,
-                            "description": "Restrict results to sources published within the last N days. Honored natively by Brave (freshness), Tavily (start_date), Exa (startPublishedDate), and TinyFish (recency window); providers that cannot honor filters (Firecrawl) are skipped for filtered requests. Also hinted to the Grok prompt. Use only one of recency_days, time_range, start_date/end_date."
+                            "description": "Restrict results to sources published within the last N days. Honored natively by Brave (freshness), Tavily (start_date), Exa (startPublishedDate), Keenable (published_after), and TinyFish (recency window); providers that cannot honor filters (Firecrawl) are skipped for filtered requests. Also hinted to the Grok prompt. Use only one of recency_days, time_range, start_date/end_date."
                         },
                         "time_range": {
                             "type": "string",
                             "enum": ["day", "week", "month", "year"],
-                            "description": "Relative publish window (strict filter): Brave pd/pw/pm/py, Tavily time_range, Exa/TinyFish as a start bound. Tavily keeps undated pages unless filter_by_published_date=true."
+                            "description": "Relative publish window (strict filter): Brave pd/pw/pm/py, Tavily time_range, Exa/Keenable/TinyFish as a start bound. Tavily keeps undated pages unless filter_by_published_date=true."
                         },
                         "start_date": {
                             "type": "string",
-                            "description": "Earliest publish date, YYYY-MM-DD (strict filter). Brave freshness range, Tavily start_date, Exa startPublishedDate, TinyFish start bound."
+                            "description": "Earliest publish date, YYYY-MM-DD (strict filter). Brave freshness range, Tavily start_date, Exa startPublishedDate, Keenable published_after, TinyFish start bound."
                         },
                         "end_date": {
                             "type": "string",
-                            "description": "Latest publish date, YYYY-MM-DD (strict filter). Brave, Tavily and Exa honor it; TinyFish and Firecrawl are skipped."
+                            "description": "Latest publish date, YYYY-MM-DD (strict filter). Brave, Tavily, Exa and Keenable honor it; TinyFish and Firecrawl are skipped."
                         },
                         "country": {
                             "type": "string",
@@ -495,12 +495,12 @@ fn tools_list() -> Value {
                         "include_domains": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Only return results from these domains. Brave (site: operator plus host filter) and Tavily/Exa/TinyFish (native domain parameters) honor it strictly; filter-blind providers are skipped. Grok receives it as a soft preference."
+                            "description": "Only return results from these domains. Brave (site: operator plus host filter) and Tavily/Exa/TinyFish/Keenable (native domain parameters) honor it strictly; filter-blind providers are skipped. Grok receives it as a soft preference."
                         },
                         "exclude_domains": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Suppress results from these domains. Brave (-site: operator plus host filter) and Tavily/Exa/TinyFish (native domain parameters) honor it strictly; filter-blind providers are skipped. Grok receives it as a soft instruction."
+                            "description": "Suppress results from these domains. Brave (-site: operator plus host filter) and Tavily/Exa/TinyFish/Keenable (native domain parameters) honor it strictly; filter-blind providers are skipped. Grok receives it as a soft instruction."
                         },
                         "include_content": {
                             "type": "boolean",
@@ -626,18 +626,18 @@ fn tools_list() -> Value {
             },
             {
                 "name": "provider_status",
-                "description": "Configuration check that makes no provider request and costs no quota: which providers (Brave, Tavily, Exa, TinyFish, Firecrawl, Grok) are configured, the active web_search engine, and the order each tool tries providers in. Never returns secrets. Use this first when checking setup.",
+                "description": "Configuration check that makes no provider request and costs no quota: which providers (Brave, Tavily, Exa, TinyFish, Firecrawl, Keenable, Grok) are configured, the active web_search engine, and the order each tool tries providers in. Never returns secrets. Use this first when checking setup.",
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
                 "name": "doctor",
-                "description": "Live health check: calls each provider (Brave, Tavily, Exa, TinyFish, Firecrawl, Grok) and reports status ok / not_configured / auth_error / rate_limited / timeout / error, plus masked configuration. It may consume provider quota, so call it only for explicit diagnostics; use provider_status for a free configuration check.",
+                "description": "Live health check: calls each provider (Brave, Tavily, Exa, TinyFish, Firecrawl, Keenable, Grok) and reports status ok / not_configured / auth_error / rate_limited / timeout / error, plus masked configuration. It may consume provider quota, so call it only for explicit diagnostics; use provider_status for a free configuration check.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "provider": {
                             "type": "string",
-                            "enum": ["all", "brave", "tavily", "exa", "tinyfish", "firecrawl", "grok"],
+                            "enum": ["all", "brave", "tavily", "exa", "tinyfish", "firecrawl", "keenable", "grok"],
                             "description": "Check one provider only. Default all."
                         }
                     }

@@ -8,7 +8,7 @@ llm-search merges configuration from three layers:
 2. **TOML config file** — `$LLM_SEARCH_CONFIG` if set, otherwise `<home>/.config/grok-search-rs/config.toml`. `<home>` is `$HOME` on Unix / Git Bash, `%USERPROFILE%` on native Windows shells (PowerShell, cmd). See [Config file](#config-file).
 3. **Built-in defaults** (lowest).
 
-**Naming.** A setting is named after what it belongs to: llm-search's own settings use `LLM_SEARCH_*`, a provider's settings use that provider's name (`BRAVE_*`, `TAVILY_*`, `EXA_*`, `TINYFISH_*`, `FIRECRAWL_*`), and the Grok engine's settings use `GROK_SEARCH_*`.
+**Naming.** A setting is named after what it belongs to: llm-search's own settings use `LLM_SEARCH_*`, a provider's settings use that provider's name (`BRAVE_*`, `TAVILY_*`, `EXA_*`, `TINYFISH_*`, `FIRECRAWL_*`, `KEENABLE_*`), and the Grok engine's settings use `GROK_SEARCH_*`.
 
 Booleans accept `1`, `true`, or `yes` as enabled; any other value is disabled.
 
@@ -28,12 +28,13 @@ Both carry the same values. This document uses env names; on the remote transpor
 | Exa API key | `EXA_API_KEY` | `X-Exa-Api-Key` |
 | TinyFish API key | `TINYFISH_API_KEY` | `X-Tinyfish-Api-Key` |
 | Firecrawl API key | `FIRECRAWL_API_KEY` | `X-Firecrawl-Api-Key` |
+| Keenable API key | `KEENABLE_API_KEY` | `X-Keenable-Api-Key` |
 | GitHub token | `GITHUB_TOKEN` | `X-GitHub-Token` |
 | Grok API key | `GROK_SEARCH_API_KEY` | `X-Grok-Api-Key` |
 | Grok gateway URL | `GROK_SEARCH_URL` | `X-Grok-Base-Url` (HTTPS only) |
 | Grok model | `GROK_SEARCH_MODEL` | `X-Grok-Model` |
 
-Only these nine are accepted as headers. Everything else (engine choice, orders, timeouts, budgets, provider base URLs, feature toggles) is **operator-fixed**: set once in the server's environment. `GROK_SEARCH_URL` / `GROK_SEARCH_MODEL` also have operator defaults that the headers override per request.
+Only these ten are accepted as headers. Everything else (engine choice, orders, timeouts, budgets, provider base URLs, feature toggles) is **operator-fixed**: set once in the server's environment. `GROK_SEARCH_URL` / `GROK_SEARCH_MODEL` also have operator defaults that the headers override per request.
 
 Over HTTP the server strips these from its own environment at startup, so they never apply to a request: every API key above, `BRAVE_SEARCH_API_KEY`, `GROK_SEARCH_PROTOCOL`, and OAuth (`GROK_SEARCH_AUTH_MODE` / `GROK_SEARCH_AUTH_FILE`). The remote server therefore speaks only the Grok **Responses** protocol and never uses OAuth; both other options are stdio-only.
 
@@ -167,15 +168,27 @@ Semantic (embeddings-first) search with native domain and published-date filters
 
 Every search requests `contents.highlights`, so each result's `description` carries Exa's excerpts from the page (separate excerpts are joined by a `[...]` line). The tool's `objective` is sent unchanged with the query.
 
+## Keenable
+
+Semantic search and fetch with native domain and published-date filters. By default it is tried last in every chain; name it in an order variable to move it up.
+
+| Variable | Default | Description |
+|---|---|---|
+| `KEENABLE_API_KEY` | unset | Enables Keenable search and fetch. |
+| `KEENABLE_API_URL` | `https://api.keenable.ai` | Keenable API base URL. |
+| `KEENABLE_ENABLED` | `true` | Set to `false` to disable Keenable even if a key is configured. |
+
+Each result's `description` carries an excerpt of up to 2,000 characters. `objective` is sent with the query; Keenable accepts 1,000 characters, so a longer one is cut and reported in `warnings`. One `include_domains` entry maps to Keenable's `site` parameter, several become `site:` operators in the query.
+
 ## Source chain
 
 The source chain is the ordered list of configured providers. Search fallback (after Brave and Tavily in `quick` / `deep`, or after Grok in the Grok engine) and generic `web_fetch` walk it in order; the first provider with usable output wins. Providers that cannot honor a filter are skipped for that request. The whole walk shares one deadline (`LLM_SEARCH_TIMEOUT_SECONDS`), so a slow provider cannot multiply the budget by the chain length.
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_SEARCH_SOURCE_PROVIDERS` | unset | The providers to use and their chain order, as `a,b,c` or `[a, b, c]` (valid names: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`). Providers left out are not used by either engine. Unset = every configured provider in the order `tavily, exa, tinyfish, firecrawl, brave`. Unknown names fail at startup. |
+| `LLM_SEARCH_SOURCE_PROVIDERS` | unset | The providers to use and their chain order, as `a,b,c` or `[a, b, c]` (valid names: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`, `keenable`). Providers left out are not used by either engine. Unset = every configured provider in the order `tavily, exa, tinyfish, firecrawl, brave, keenable`. Unknown names fail at startup. |
 
-**Providers and specialist extractors are different things.** A provider (Brave, Tavily, Exa, TinyFish, Firecrawl) is an external service behind an API key. A specialist extractor (GitHub, StackExchange, arXiv, Wikipedia) is a key-free parser for one family of URLs; it is never configured and never part of the chain. With **no provider configured**, `web_fetch` still reads those four families and fails on every other URL.
+**Providers and specialist extractors are different things.** A provider (Brave, Tavily, Exa, TinyFish, Firecrawl, Keenable) is an external service behind an API key. A specialist extractor (GitHub, StackExchange, arXiv, Wikipedia) is a key-free parser for one family of URLs; it is never configured and never part of the chain. With **no provider configured**, `web_fetch` still reads those four families and fails on every other URL.
 
 ## Timeouts and cache
 
@@ -253,6 +266,9 @@ TOML keys use lowercase `snake_case`; env names use `UPPER_CASE`. The names are 
 | `firecrawl_api_key` | `FIRECRAWL_API_KEY` |
 | `firecrawl_api_url` | `FIRECRAWL_API_URL` |
 | `firecrawl_enabled` | `FIRECRAWL_ENABLED` |
+| `keenable_api_key` | `KEENABLE_API_KEY` |
+| `keenable_api_url` | `KEENABLE_API_URL` |
+| `keenable_enabled` | `KEENABLE_ENABLED` |
 | `github_token` | `GITHUB_TOKEN` |
 | `grok_api_key` | `GROK_SEARCH_API_KEY` |
 | `grok_api_url` | `GROK_SEARCH_URL` |

@@ -291,7 +291,7 @@ fn host_of(url: &str) -> Option<String> {
 
 /// Accepts `example.com`, `www.example.com`, or a URL; returns the bare
 /// lowercase host without `www.`.
-fn normalize_domain(domain: &str) -> Option<String> {
+pub(crate) fn normalize_domain(domain: &str) -> Option<String> {
     let trimmed = domain.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
         return None;
