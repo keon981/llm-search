@@ -28,6 +28,10 @@ pub struct WebSearchInput {
     /// `"deep"`, or `"verify"`. Ignored, with a warning, in Grok mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Providers for this call only, replacing the configured list for the
+    /// mode. Empty uses the configuration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
     /// Router mode only: results to return, clamped to 1..=20 (default 5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_results: Option<usize>,

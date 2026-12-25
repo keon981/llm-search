@@ -260,6 +260,23 @@ pub fn parse_search_extensions(
     })
 }
 
+/// `web_search.providers`: one name, `a,b`, or an array of names.
+pub fn parse_providers(args: &Value) -> Result<Vec<String>> {
+    let names = match args.get("providers") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(names)) => names.clone(),
+        Some(Value::Array(_)) => opt_string_array(args, "web_search", "providers")?
+            .unwrap_or_default()
+            .join(","),
+        Some(_) => {
+            return Err(invalid(
+                "web_search.providers must be a string or an array of strings".to_string(),
+            ))
+        }
+    };
+    Ok(crate::config::split_names(&names))
+}
+
 /// `web_search` research fields (`mode=research`), returned under Tavily
 /// research names, plus the `research_id` to resume. Only read when the mode
 /// is research; elsewhere these keys are ignored like any unknown key.
@@ -437,6 +454,18 @@ pub(crate) fn opt_seconds(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn providers_accept_a_string_or_an_array() {
+        let parse = |value: Value| parse_providers(&json!({ "providers": value }));
+        assert_eq!(parse(json!("Exa")).unwrap(), ["exa"]);
+        assert_eq!(parse(json!("exa, brave")).unwrap(), ["exa", "brave"]);
+        assert_eq!(parse(json!(["exa", "brave"])).unwrap(), ["exa", "brave"]);
+        assert!(parse(Value::Null).unwrap().is_empty());
+        assert!(parse_providers(&json!({})).unwrap().is_empty());
+        assert!(parse(json!(3)).is_err());
+        assert!(parse(json!(["exa", 3])).is_err());
+    }
 
     #[test]
     fn research_params_validate() {

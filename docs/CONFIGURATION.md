@@ -71,6 +71,8 @@ claude mcp add --transport http llm-search https://<host>/mcp \
 
 `mode=verify` merges its providers round-robin (each one's first result, then each one's second), so `max_results` never drops a provider that ranked behind another. `provider_status` shows the order in effect for each mode.
 
+The `web_search` parameter `providers` (one name, `a,b`, or an array) replaces the list for one call in any mode. It may name a provider the configured chain leaves out, as long as its key is set, and it uses the router even with `LLM_SEARCH_PROVIDER=grok`. Nothing outside the named providers is tried, and nothing is remembered for the next call.
+
 `mode=research` works on either engine. It moves to the next provider only when one fails; a task still running at the wait limit returns its `research_id` instead. Inputs a provider has no equivalent for are not sent and are listed in `warnings`.
 
 | Provider | API | `research_model` `mini` / `auto` / `pro` | Also uses | Resumable |

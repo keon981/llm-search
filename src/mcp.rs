@@ -126,7 +126,7 @@ Queries:\n\
 - Write the keywords a matching page would contain (official names, versions, exact error text), not a full question and not the answer you expect.\n\
 - Split a multi-part question into one search per part; issue independent searches in parallel.\n\
 - Narrow with recency_days or time_range/start_date/end_date, include_domains and exclude_domains instead of writing dates or site: into the query.\n\
-- Tavily-only options (topic, search_depth, ...) apply only when Tavily serves; warnings list ignored ones.\n\
+- User names a provider (\"--quick exa\", \"--research exa,tavily\") -> that mode with providers set to it.\n\
 \n\
 Results:\n\
 - Cite sources by source_id (src_001). A provider-written answer is a summary to check against sources, never a source itself.\n\
@@ -309,6 +309,7 @@ async fn call_tool(service: &SearchService, name: &str, args: Value) -> Result<V
                 tavily: ext.tavily,
                 research,
                 research_id,
+                providers: crate::tool_params::parse_providers(&args)?,
             };
             let output = service
                 .web_search(input)
@@ -419,6 +420,13 @@ fn tools_list() -> Value {
                             "type": "string",
                             "enum": ["quick", "deep", "verify", "research"],
                             "description": "quick = Brave then Tavily (cheapest); deep = Tavily advanced then Brave, with answer and page text (default orders; the operator may reorder them, provider_status shows the live order); verify = several providers in parallel (default Brave + Tavily), merged (costs each one) — these three need engine `brave`. research = a cited report from the first working provider in the configured list (default Tavily; any engine): ONLY when the user asks for research; query is a full task description, not keywords."
+                        },
+                        "providers": {
+                            "anyOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ],
+                            "description": "Use only these providers for this call, in this order (verify: all in parallel), instead of the configured ones. Set it ONLY when the user names a provider; `--quick exa` means mode=quick, providers=\"exa\", and `--verify exa,brave` means mode=verify, providers=[\"exa\",\"brave\"]. Send it with every search the user meant it for; the next call without it uses the configured providers. If they all fail the call fails: report that, do not retry with others. Names: brave, tavily, exa, tinyfish, firecrawl, keenable (not research), grok (research only)."
                         },
                         "research_model": { "type": "string", "enum": ["mini", "pro", "auto"], "description": "mode=research. mini for a narrow question, pro for a broad multi-part topic, auto (default) for the rest." },
                         "output_schema": { "type": "object", "description": "mode=research. JSON Schema (with `properties`) for a structured report; content is then that JSON." },
@@ -877,6 +885,32 @@ mod tests {
 
         assert_eq!(response["id"], 7);
         assert_eq!(response["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn web_search_passes_the_requested_providers_on() {
+        let service = SearchService::fake_with_sources();
+        for providers in [json!("nope"), json!(["tavily", "nope"])] {
+            let error = handle_request(
+                &service,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "web_search",
+                        "arguments": { "query": "q", "mode": "quick", "providers": providers }
+                    }
+                }),
+            )
+            .await
+            .expect_err("unknown provider")
+            .to_string();
+            assert!(
+                error.contains("nope") && error.contains("mode=quick"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

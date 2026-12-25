@@ -1200,11 +1200,33 @@ impl SearchService {
     /// `web_search` entry point: the Brave / Tavily router by default, the
     /// original Grok pipeline when `LLM_SEARCH_PROVIDER=grok`.
     pub async fn web_search(&self, input: WebSearchInput) -> Result<WebSearchOutput> {
-        // Research runs on Tavily whatever the configured engine.
-        if input.mode.as_deref().map(str::trim) == Some("research") {
+        let research = input.mode.as_deref().map(str::trim) == Some("research");
+        let valid = if research {
+            research_provider_names()
+        } else {
+            CANONICAL_SOURCE_ORDER
+                .iter()
+                .map(|spec| spec.name)
+                .collect()
+        };
+        if let Some(name) = input
+            .providers
+            .iter()
+            .find(|name| !valid.contains(&name.as_str()))
+        {
+            return Err(GrokSearchError::InvalidParams(format!(
+                "web_search.providers: \"{name}\" cannot serve mode={} (valid: {})",
+                input.mode.as_deref().unwrap_or("quick"),
+                valid.join(", ")
+            )));
+        }
+        // Research runs on any engine.
+        if research {
             return self.research_search(input).await;
         }
         match self.config.search_engine {
+            // Naming providers asks for the router, whatever the engine.
+            _ if !input.providers.is_empty() => self.router_search(input).await,
             SearchEngine::Brave => self.router_search(input).await,
             SearchEngine::Grok => {
                 let mut warnings = Vec::new();
@@ -1401,6 +1423,8 @@ impl SearchService {
     /// - `verify`: `LLM_SEARCH_VERIFY_PROVIDERS` (default Brave and Tavily) in
     ///   parallel, merged by URL; the rest of the chain only when all fail.
     ///
+    /// `input.providers` replaces the mode's list, and nothing else steps in.
+    ///
     /// Every provider tried before the one that served the result is listed
     /// in `fallbacks`, and `notice` asks the caller to disclose it.
     async fn router_search(&self, input: WebSearchInput) -> Result<WebSearchOutput> {
@@ -1439,7 +1463,7 @@ impl SearchService {
 
         let active = self.active_sources();
         let find = |name: &str| active.iter().find(|entry| entry.spec.name == name).cloned();
-        if active.is_empty() {
+        if active.is_empty() && input.providers.is_empty() {
             return Err(GrokSearchError::MissingConfig(
                 "BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY, FIRECRAWL_API_KEY or KEENABLE_API_KEY (web_search has no search provider configured)",
             ));
@@ -1456,8 +1480,21 @@ impl SearchService {
             tavily: &input.tavily,
         };
         let mut fallbacks: Vec<SearchFallback> = Vec::new();
+        let mut requested: Vec<SourceEntry> = Vec::new();
+        for name in &input.providers {
+            match self.source_entry(name) {
+                Ok(entry) => requested.push(entry),
+                Err(err) => fallbacks.push(SearchFallback {
+                    provider: name.clone(),
+                    error: err.to_string(),
+                }),
+            }
+        }
         let mut merged_names: Vec<&'static str> = Vec::new();
         let served = match mode {
+            RouterMode::Quick | RouterMode::Deep if !input.providers.is_empty() => {
+                router_first_hit(&requested, &call, &mut fallbacks).await
+            }
             RouterMode::Quick | RouterMode::Deep => {
                 let names: Vec<&'static str> = active.iter().map(|entry| entry.spec.name).collect();
                 let order: Vec<SourceEntry> = router_mode_order(&names, mode, &self.config)
@@ -1467,12 +1504,12 @@ impl SearchService {
                 router_first_hit(&order, &call, &mut fallbacks).await
             }
             RouterMode::Verify => {
-                let listed: Vec<SourceEntry> = self
-                    .config
-                    .verify_providers
-                    .iter()
-                    .filter_map(|name| find(name))
-                    .collect();
+                let listed: Vec<SourceEntry> = if input.providers.is_empty() {
+                    let names = self.config.verify_providers.iter();
+                    names.filter_map(|name| find(name)).collect()
+                } else {
+                    requested
+                };
                 let attempts =
                     join_all(listed.iter().map(|entry| router_attempt(entry, &call))).await;
                 let mut successes: Vec<(&'static str, DetailedSearch)> = Vec::new();
@@ -1489,9 +1526,10 @@ impl SearchService {
                     let rest: Vec<SourceEntry> = active
                         .iter()
                         .filter(|entry| {
-                            !listed
-                                .iter()
-                                .any(|asked| asked.spec.name == entry.spec.name)
+                            input.providers.is_empty()
+                                && !listed
+                                    .iter()
+                                    .any(|asked| asked.spec.name == entry.spec.name)
                         })
                         .cloned()
                         .collect();
@@ -2470,8 +2508,12 @@ impl SearchService {
                 (vec![name], Some(id))
             }
             None => {
-                let names = self.config.research_providers.iter();
-                (names.map(String::as_str).collect(), None)
+                let names = if input.providers.is_empty() {
+                    &self.config.research_providers
+                } else {
+                    &input.providers
+                };
+                (names.iter().map(String::as_str).collect(), None)
             }
         };
 
@@ -2492,7 +2534,7 @@ impl SearchService {
                 )
                 .await
                 .map(|outcome| (name, display, provider.used_inputs(&input), outcome)),
-                Err(GrokSearchError::MissingConfig(key)) => {
+                Err(GrokSearchError::MissingConfig(key)) if input.providers.is_empty() => {
                     unconfigured.push(key);
                     continue;
                 }
@@ -2655,19 +2697,34 @@ impl SearchService {
                 research_provider_names().join(", ")
             ))
         };
-        let spec = CANONICAL_SOURCE_ORDER
-            .iter()
-            .copied()
-            .find(|spec| spec.name == name && spec.supports_research)
-            .ok_or_else(unknown)?;
-        let provider = self
+        if !research_provider_names().contains(&name) {
+            return Err(unknown());
+        }
+        let SourceEntry { spec, provider } = self.source_entry(name)?;
+        Ok((spec.display, provider.into_research().ok_or_else(unknown)?))
+    }
+
+    /// The source provider called `name`, also when the configured chain
+    /// leaves it out. `MissingConfig` means its key is absent or the provider
+    /// is disabled.
+    fn source_entry(&self, name: &str) -> Result<SourceEntry> {
+        if let Some(entry) = self
             .active_sources()
             .into_iter()
             .find(|entry| entry.spec.name == name)
-            .map(|entry| entry.provider)
-            .or_else(|| instantiate_source(spec, &self.config, &self.http_client))
+        {
+            return Ok(entry);
+        }
+        let spec = CANONICAL_SOURCE_ORDER
+            .iter()
+            .copied()
+            .find(|spec| spec.name == name)
+            .ok_or_else(|| {
+                GrokSearchError::InvalidParams(format!("unknown source provider \"{name}\""))
+            })?;
+        let provider = instantiate_source(spec, &self.config, &self.http_client)
             .ok_or(GrokSearchError::MissingConfig(spec.key_var))?;
-        Ok((spec.display, provider.into_research().ok_or_else(unknown)?))
+        Ok(SourceEntry { spec, provider })
     }
 
     /// The provider that serves `web_map` / `web_crawl`: a map-capable slot
@@ -3879,8 +3936,6 @@ async fn router_attempt(
     }
 }
 
-/// [`router_attempt`] for an optional provider, tagged with its name; `None`
-/// when the provider is not configured.
 /// Try `order` in sequence; the first provider with a usable result serves.
 /// Every provider tried before it lands in `fallbacks`.
 async fn router_first_hit(
@@ -6479,6 +6534,147 @@ mod router_tests {
             out.warnings,
             ["ignored in research mode: citation_format, include_domains"]
         );
+    }
+
+    fn asking(mode: &str, providers: &[&str]) -> WebSearchInput {
+        WebSearchInput {
+            providers: providers.iter().map(|name| name.to_string()).collect(),
+            ..input(Some(mode))
+        }
+    }
+
+    #[tokio::test]
+    async fn requested_providers_replace_the_configured_ones_for_one_call() {
+        let brave = Scripted::ok("brave", vec!["https://b.example/"]);
+        let tavily = Scripted::ok("tavily", vec!["https://t.example/"]);
+        let exa = Scripted::ok("exa", vec!["https://e.example/"]);
+        let keenable = Scripted::ok("keenable", vec!["https://k.example/"]);
+        let svc = router_service(vec![
+            (&BRAVE_SPEC, brave.clone()),
+            (&TAVILY_SPEC, tavily.clone()),
+            (&EXA_SPEC, exa.clone()),
+            (&KEENABLE_SPEC, keenable.clone()),
+        ]);
+        let calls = |provider: &Scripted| provider.calls.load(Ordering::SeqCst);
+
+        for mode in ["quick", "deep"] {
+            let out = svc.web_search(asking(mode, &["exa"])).await.expect(mode);
+            assert_eq!(out.search_provider, "exa", "{mode}");
+            assert_eq!(out.mode.as_deref(), Some(mode));
+            assert!(!out.fallback_used);
+        }
+        let out = svc
+            .web_search(asking("verify", &["exa", "keenable"]))
+            .await
+            .expect("verify");
+        assert_eq!(out.search_provider, "mixed");
+        assert_eq!(out.sources_count, 2);
+        assert_eq!((calls(&exa), calls(&keenable)), (3, 1));
+        assert_eq!((calls(&brave), calls(&tavily)), (0, 0));
+
+        // Nothing is remembered: the next call uses the configured order.
+        let out = svc.web_search(input(None)).await.expect("default");
+        assert_eq!(out.search_provider, "brave");
+    }
+
+    #[tokio::test]
+    async fn requested_providers_fail_without_trying_the_configured_ones() {
+        let brave = Scripted::ok("brave", vec!["https://b.example/"]);
+        let exa = Scripted::failing("exa", "HTTP 500");
+        let svc = router_service(vec![(&BRAVE_SPEC, brave.clone()), (&EXA_SPEC, exa)]);
+        for mode in ["quick", "deep", "verify"] {
+            let err = svc
+                .web_search(asking(mode, &["exa", "keenable"]))
+                .await
+                .expect_err(mode)
+                .to_string();
+            assert!(
+                err.contains("HTTP 500") && err.contains("KEENABLE_API_KEY"),
+                "{mode}: {err}"
+            );
+        }
+        assert_eq!(brave.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn requested_research_providers_replace_the_configured_ones() {
+        let tavily = Researcher::new(0, ResearchEnd::Report);
+        let slots: Vec<(&'static ProviderSpec, Arc<dyn SourceProvider>)> = vec![
+            (&TAVILY_SPEC, tavily.clone()),
+            (&EXA_SPEC, Researcher::new(0, ResearchEnd::Report)),
+            (&TINYFISH_SPEC, Researcher::new(0, ResearchEnd::Failed)),
+        ];
+        let svc = research_service("tavily", slots, 5_000);
+
+        let out = svc
+            .web_search(asking("research", &["exa"]))
+            .await
+            .expect("exa");
+        assert_eq!(out.search_provider, "exa");
+
+        let err = svc
+            .web_search(asking("research", &["tinyfish", "firecrawl"]))
+            .await
+            .expect_err("both fail")
+            .to_string();
+        assert!(
+            err.contains("quota") && err.contains("FIRECRAWL_API_KEY"),
+            "{err}"
+        );
+        assert_eq!(tavily.starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn requested_providers_must_exist_and_serve_the_mode() {
+        let brave = Scripted::ok("brave", vec!["https://b.example/"]);
+        let svc = router_service(vec![(&BRAVE_SPEC, brave.clone())]);
+        for (mode, name) in [
+            ("quick", "nope"),
+            ("deep", "grok"),
+            ("research", "keenable"),
+        ] {
+            let err = svc
+                .web_search(asking(mode, &["brave", name]))
+                .await
+                .expect_err(name);
+            assert!(matches!(err, GrokSearchError::InvalidParams(_)), "{err}");
+            let err = err.to_string();
+            assert!(
+                err.contains(name) && err.contains(mode) && err.contains("valid: "),
+                "{err}"
+            );
+        }
+        assert_eq!(brave.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The configured chain is a default, not a limit on what a caller may
+    /// name.
+    #[tokio::test]
+    async fn requested_providers_may_be_outside_the_configured_chain() {
+        let svc = router_service_with(
+            &[
+                ("LLM_SEARCH_SOURCE_PROVIDERS", "brave"),
+                ("EXA_API_KEY", "test-key"),
+            ],
+            vec![(&BRAVE_SPEC, Scripted::ok("brave", vec![]))],
+        );
+        assert!(svc.source_entry("exa").is_ok());
+        assert!(matches!(
+            svc.source_entry("tinyfish"),
+            Err(GrokSearchError::MissingConfig("TINYFISH_API_KEY"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn requested_providers_use_the_router_on_the_grok_engine() {
+        let exa = Scripted::ok("exa", vec!["https://e.example/"]);
+        let mut svc = router_service(vec![(&EXA_SPEC, exa)]);
+        svc.config.search_engine = SearchEngine::Grok;
+        let out = svc
+            .web_search(asking("quick", &["exa"]))
+            .await
+            .expect("exa");
+        assert_eq!(out.search_provider, "exa");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 多家搜尋工具擴充計畫
 
-> 狀態：進行中
+> 狀態：四個迭代已完成，尚未發版；第 8 節驗收第 5 項要等發版並重啟 Claude Code 後測
 > 日期：2026-12-25
 > 基底：llm-search 0.2.1，加上分支 `feat/exa/highlights-objective`（迭代 1 會用到它新增的 `objective`）
 
@@ -17,7 +17,7 @@
 | 1（完成） | 支援 Keenable | 行為不變 |
 | 2（完成） | `verify` 可設多家，預設 `brave`、`tavily` | 家數不變，修正來源被截掉的 bug |
 | 3（完成） | `research` 可設一家或多家，預設 `tavily` | 行為不變 |
-| 4 | 單次呼叫臨時換家（`--quick exa`） | 行為不變 |
+| 4（完成） | 單次呼叫臨時換家（`--quick exa`） | 行為不變 |
 
 每個迭代完成並通過檢查後 commit 一次，都在 `feat/exa/highlights-objective` 分支上。
 

@@ -933,8 +933,8 @@ fn bool_value(map: &HashMap<String, String>, key: &str, default: bool) -> bool {
 /// first occurrence winning. Absent/blank values yield an empty list.
 /// A provider-name list: `a,b,c` or `[a, b, c]` (quoted items allowed, as in
 /// `["a", "b"]`). Names are trimmed, lowercased, and deduplicated in order.
-fn name_list(map: &HashMap<String, String>, key: &str) -> Vec<String> {
-    let raw = map.get(key).map(String::as_str).unwrap_or_default().trim();
+pub(crate) fn split_names(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
     let raw = raw
         .strip_prefix('[')
         .and_then(|inner| inner.strip_suffix(']'))
@@ -951,6 +951,10 @@ fn name_list(map: &HashMap<String, String>, key: &str) -> Vec<String> {
         }
     }
     names
+}
+
+fn name_list(map: &HashMap<String, String>, key: &str) -> Vec<String> {
+    split_names(map.get(key).map(String::as_str).unwrap_or_default())
 }
 
 /// [`name_list`] with a default for an absent or blank value.

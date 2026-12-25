@@ -43,7 +43,7 @@ MCP client
 - **verify** — the providers in `LLM_SEARCH_VERIFY_PROVIDERS` (default Brave and Tavily) in parallel, merged round-robin by rank and deduplicated (`search_provider: "mixed"` when more than one answered); the rest of the chain only if all of them fail.
 - **research** — walks `LLM_SEARCH_RESEARCH_PROVIDERS` (default Tavily) until one completes a report. Each provider implements `ResearchProvider` (`src/research.rs`): start a task and read its state. The shared loop polls (2 s growing ×1.5 to 10 s) up to the wait limit; past the limit it returns the task id and status instead of failing. A failed task moves to the next provider; one that is or may still be running does not. `research_id` resumes a task with the provider named in its prefix (Tavily ids have none). Brave and Grok hold one request open until the report is done, so they have no id.
 
-`LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` reorder quick and deep: listed providers first, unlisted configured ones behind them in the default order. Parameters never change the order.
+`LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` reorder quick and deep: listed providers first, unlisted configured ones behind them in the default order. Only the `providers` parameter overrides this: it replaces the list for that one call in every mode, and no other provider steps in when the named ones fail.
 
 Request parameters come in four kinds:
 
