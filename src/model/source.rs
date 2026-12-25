@@ -145,6 +145,21 @@ pub fn merge_sources(primary: Vec<Source>, secondary: Vec<Source>) -> Vec<Source
     merged
 }
 
+/// Merge ranked lists round-robin: every list's first result, then every
+/// second one, and so on. A URL found by several lists is kept once, from the
+/// list that ranked it highest.
+pub fn interleave_sources(lists: Vec<Vec<Source>>) -> Vec<Source> {
+    let mut lists: Vec<_> = lists.into_iter().map(Vec::into_iter).collect();
+    let mut ranked = Vec::new();
+    loop {
+        let round: Vec<Source> = lists.iter_mut().filter_map(Iterator::next).collect();
+        if round.is_empty() {
+            return merge_sources(ranked, Vec::new());
+        }
+        ranked.extend(round);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

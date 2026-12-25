@@ -78,6 +78,10 @@ pub struct Config {
     /// `web_search` `mode=deep` provider order (`LLM_SEARCH_DEEP_ORDER`), same
     /// rules. Empty = default (Tavily, Brave, then the chain).
     pub deep_order: Vec<String>,
+    /// Providers `web_search` `mode=verify` asks in parallel
+    /// (`LLM_SEARCH_VERIFY_PROVIDERS`). Unlike the orders above, providers
+    /// left out are not asked unless every listed one fails.
+    pub verify_providers: Vec<String>,
     pub default_extra_sources: usize,
     pub fallback_sources: usize,
     pub fetch_max_chars: Option<usize>,
@@ -191,6 +195,7 @@ impl std::fmt::Debug for Config {
             .field("source_providers", &self.source_providers)
             .field("quick_order", &self.quick_order)
             .field("deep_order", &self.deep_order)
+            .field("verify_providers", &self.verify_providers)
             .field("default_extra_sources", &self.default_extra_sources)
             .field("fallback_sources", &self.fallback_sources)
             .field("fetch_max_chars", &self.fetch_max_chars)
@@ -210,6 +215,23 @@ impl std::fmt::Debug for Config {
             .field("config_file_path", &self.config_file_path)
             .field("config_file_state", &self.config_file_state)
             .finish()
+    }
+}
+
+/// A provider list in the config file: `"exa"` or `["exa", "tavily"]`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum NameList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl NameList {
+    fn joined(self) -> String {
+        match self {
+            NameList::One(name) => name,
+            NameList::Many(names) => names.join(","),
+        }
     }
 }
 
@@ -248,6 +270,7 @@ struct ConfigFile {
     source_providers: Option<Vec<String>>,
     quick_order: Option<Vec<String>>,
     deep_order: Option<Vec<String>>,
+    verify_providers: Option<NameList>,
     default_extra_sources: Option<usize>,
     fallback_sources: Option<usize>,
     fetch_max_chars: Option<usize>,
@@ -328,6 +351,10 @@ impl ConfigFile {
         insert(
             "LLM_SEARCH_DEEP_ORDER",
             self.deep_order.map(|list| list.join(",")),
+        );
+        insert(
+            "LLM_SEARCH_VERIFY_PROVIDERS",
+            self.verify_providers.map(NameList::joined),
         );
         insert(
             "GROK_SEARCH_EXTRA_SOURCES",
@@ -523,6 +550,11 @@ impl Config {
             source_providers: name_list(&map, "LLM_SEARCH_SOURCE_PROVIDERS"),
             quick_order: name_list(&map, "LLM_SEARCH_QUICK_ORDER"),
             deep_order: name_list(&map, "LLM_SEARCH_DEEP_ORDER"),
+            verify_providers: name_list_or(
+                &map,
+                "LLM_SEARCH_VERIFY_PROVIDERS",
+                &["brave", "tavily"],
+            ),
             default_extra_sources: usize_value(&map, "GROK_SEARCH_EXTRA_SOURCES", 3),
             fallback_sources: usize_value(&map, "GROK_SEARCH_FALLBACK_SOURCES", 5),
             fetch_max_chars: optional_positive_usize(&map, "LLM_SEARCH_FETCH_MAX_CHARS"),
@@ -759,6 +791,9 @@ pub const CONFIG_TEMPLATE: &str = r#"# llm-search global configuration (GrokSear
 # deep_order         = ["tavily", "brave", "exa", "tinyfish", "firecrawl", "keenable"]
 #                                     # web_search mode order (default shown);
 #                                     # unlisted providers follow in default order
+# verify_providers   = ["brave", "tavily"]
+#                                     # asked in parallel by mode=verify;
+#                                     # a single name may be a plain string
 
 # ── Endpoints (only set when using a self-hosted gateway) ─────
 # grok_api_url            = "https://api.x.ai"
@@ -893,6 +928,16 @@ fn name_list(map: &HashMap<String, String>, key: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// [`name_list`] with a default for an absent or blank value.
+fn name_list_or(map: &HashMap<String, String>, key: &str, default: &[&str]) -> Vec<String> {
+    let names = name_list(map, key);
+    if names.is_empty() {
+        default.iter().map(|name| name.to_string()).collect()
+    } else {
+        names
+    }
 }
 
 fn bool_literal(value: &str) -> bool {

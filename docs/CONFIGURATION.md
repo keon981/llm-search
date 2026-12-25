@@ -66,8 +66,9 @@ claude mcp add --transport http llm-search https://<host>/mcp \
 | `LLM_SEARCH_PROVIDER` | `brave` | Engine for `web_search`. `brave`: route across search providers by `mode`. `grok`: the Grok engine writes the answer and the source chain adds sources (`mode` is ignored, except `research`). Unknown values log a warning and use `brave`. |
 | `LLM_SEARCH_QUICK_ORDER` | unset | `mode=quick` provider order, as `a,b,c` or `[a, b, c]`. Listed providers go first in that order; unlisted configured ones follow in the default order (Brave, Tavily, then the source chain). Listed but unconfigured providers are skipped. Unknown names fail at startup. |
 | `LLM_SEARCH_DEEP_ORDER` | unset | Same for `mode=deep` (default Tavily, Brave, then the source chain). |
+| `LLM_SEARCH_VERIFY_PROVIDERS` | `brave,tavily` | Providers `mode=verify` asks in parallel, as one name, `a,b,c` or `[a, b, c]`. Only these are asked; the rest of the chain is used when all of them fail. Unconfigured providers are skipped, unknown names fail at startup. |
 
-`mode=verify` always runs Brave and Tavily in parallel, then the rest of the chain if both fail. `mode=research` uses Tavily Research on either engine. `provider_status` shows the order in effect for each mode.
+`mode=verify` merges its providers round-robin (each one's first result, then each one's second), so `max_results` never drops a provider that ranked behind another. `mode=research` uses Tavily Research on either engine. `provider_status` shows the order in effect for each mode.
 
 ## Brave
 
@@ -249,6 +250,7 @@ TOML keys use lowercase `snake_case`; env names use `UPPER_CASE`. The names are 
 | `llm_search_provider` | `LLM_SEARCH_PROVIDER` |
 | `quick_order` | `LLM_SEARCH_QUICK_ORDER` |
 | `deep_order` | `LLM_SEARCH_DEEP_ORDER` |
+| `verify_providers` (string or array) | `LLM_SEARCH_VERIFY_PROVIDERS` |
 | `source_providers` | `LLM_SEARCH_SOURCE_PROVIDERS` |
 | `brave_api_key` | `BRAVE_API_KEY` |
 | `brave_api_url` | `BRAVE_API_URL` |

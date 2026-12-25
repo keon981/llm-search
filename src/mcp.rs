@@ -120,7 +120,7 @@ Pick the tool:\n\
 web_search modes (quick/deep/verify need engine brave; research runs on any):\n\
 - quick (default): cheapest. Discovery, docs, URLs, news.\n\
 - deep: Tavily advanced with an answer and page text. Use when the answer needs page content.\n\
-- verify: Brave and Tavily in parallel, merged. For important or disputed claims; costs both quotas.\n\
+- verify: several providers in parallel, merged. For important or disputed claims; costs each quota.\n\
 \n\
 Queries:\n\
 - Write the keywords a matching page would contain (official names, versions, exact error text), not a full question and not the answer you expect.\n\
@@ -408,7 +408,7 @@ fn tools_list() -> Value {
         "tools": [
             {
                 "name": "web_search",
-                "description": "Search the live web. Use for discovery and current facts when you do not have a URL; if the user gave an exact URL, call web_fetch on it first. The server's engine (LLM_SEARCH_PROVIDER) decides the pipeline: `brave` (default) routes Brave / Tavily by `mode` — quick (default): Brave first, Tavily fallback, for broad discovery, docs, URLs, news; deep: Tavily advanced first with a Tavily answer and inline page text, for research; verify: Brave and Tavily in parallel, merged, for important claims that need cross-checking. `grok` returns a Grok-written answer plus sources (mode is ignored). Tavily-only parameters apply only when Tavily serves (deep, verify, or quick after a Brave failure); otherwise `warnings` lists them as ignored. Every result has `source_log` (cite sources by `source_id`, e.g. src_001). When `notice` is present a fallback provider served the result: say so in your answer. When truncated=true, recover trimmed text via web_fetch or get_sources.",
+                "description": "Search the live web. Use for discovery and current facts when you do not have a URL; if the user gave an exact URL, call web_fetch on it first. The server's engine (LLM_SEARCH_PROVIDER) decides the pipeline: `brave` (default) routes Brave / Tavily by `mode` — quick (default): Brave first, Tavily fallback, for broad discovery, docs, URLs, news; deep: Tavily advanced first with a Tavily answer and inline page text, for research; verify: several providers in parallel (default Brave and Tavily), merged, for important claims that need cross-checking. `grok` returns a Grok-written answer plus sources (mode is ignored). Tavily-only parameters apply only when Tavily serves (deep, verify, or quick after a Brave failure); otherwise `warnings` lists them as ignored. Every result has `source_log` (cite sources by `source_id`, e.g. src_001). When `notice` is present a fallback provider served the result: say so in your answer. When truncated=true, recover trimmed text via web_fetch or get_sources.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["query", "objective"],
@@ -418,7 +418,7 @@ fn tools_list() -> Value {
                         "mode": {
                             "type": "string",
                             "enum": ["quick", "deep", "verify", "research"],
-                            "description": "quick = Brave then Tavily (cheapest); deep = Tavily advanced then Brave, with answer and page text (default orders; the operator may reorder them, provider_status shows the live order); verify = Brave + Tavily in parallel, merged (costs both) — these three need engine `brave`. research = Tavily Research report (any engine): ONLY when the user asks for research; query is a full task description, not keywords."
+                            "description": "quick = Brave then Tavily (cheapest); deep = Tavily advanced then Brave, with answer and page text (default orders; the operator may reorder them, provider_status shows the live order); verify = several providers in parallel (default Brave + Tavily), merged (costs each one) — these three need engine `brave`. research = Tavily Research report (any engine): ONLY when the user asks for research; query is a full task description, not keywords."
                         },
                         "research_model": { "type": "string", "enum": ["mini", "pro", "auto"], "description": "mode=research. mini for a narrow question, pro for a broad multi-part topic, auto (default) lets Tavily pick." },
                         "output_schema": { "type": "object", "description": "mode=research. JSON Schema (with `properties`) for a structured report; content is then that JSON." },

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -12,7 +13,7 @@ use crate::model::search::{
     ContentBlock, DetailedSearch, FetchOptions, SearchFilters, SearchMessage, SearchOptions,
     SearchRequest, SearchResponse, SearchTool,
 };
-use crate::model::source::{is_junk_title, merge_sources, FetchedPage, Source};
+use crate::model::source::{interleave_sources, is_junk_title, merge_sources, FetchedPage, Source};
 use crate::model::tool::{
     FetchFailure, GetSourcesOutput, SearchFallback, SourceLogEntry, WebFetchBatchOutput,
     WebFetchOutput, WebSearchInput, WebSearchOutput,
@@ -662,6 +663,7 @@ pub fn validate_source_providers(config: &Config) -> Result<()> {
         ("LLM_SEARCH_SOURCE_PROVIDERS", &config.source_providers),
         ("LLM_SEARCH_QUICK_ORDER", &config.quick_order),
         ("LLM_SEARCH_DEEP_ORDER", &config.deep_order),
+        ("LLM_SEARCH_VERIFY_PROVIDERS", &config.verify_providers),
     ];
     for (var, names) in lists {
         for name in names {
@@ -1347,8 +1349,8 @@ impl SearchService {
     /// - `quick` (default): Brave, then Tavily, then the rest of the chain.
     /// - `deep`: Tavily (advanced depth, provider answer, inline page text),
     ///   then Brave, then the rest of the chain.
-    /// - `verify`: Brave and Tavily in parallel, merged by URL; the rest of
-    ///   the chain only when both fail.
+    /// - `verify`: `LLM_SEARCH_VERIFY_PROVIDERS` (default Brave and Tavily) in
+    ///   parallel, merged by URL; the rest of the chain only when all fail.
     ///
     /// Every provider tried before the one that served the result is listed
     /// in `fallbacks`, and `notice` asks the caller to disclose it.
@@ -1388,14 +1390,7 @@ impl SearchService {
 
         let active = self.active_sources();
         let find = |name: &str| active.iter().find(|entry| entry.spec.name == name).cloned();
-        let brave = find("brave");
-        let tavily = find("tavily");
-        let rest: Vec<SourceEntry> = active
-            .iter()
-            .filter(|entry| !matches!(entry.spec.name, "brave" | "tavily"))
-            .cloned()
-            .collect();
-        if brave.is_none() && tavily.is_none() && rest.is_empty() {
+        if active.is_empty() {
             return Err(GrokSearchError::MissingConfig(
                 "BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, TINYFISH_API_KEY, FIRECRAWL_API_KEY or KEENABLE_API_KEY (web_search has no search provider configured)",
             ));
@@ -1412,6 +1407,7 @@ impl SearchService {
             tavily: &input.tavily,
         };
         let mut fallbacks: Vec<SearchFallback> = Vec::new();
+        let mut merged_names: Vec<&'static str> = Vec::new();
         let served = match mode {
             RouterMode::Quick | RouterMode::Deep => {
                 let names: Vec<&'static str> = active.iter().map(|entry| entry.spec.name).collect();
@@ -1422,21 +1418,34 @@ impl SearchService {
                 router_first_hit(&order, &call, &mut fallbacks).await
             }
             RouterMode::Verify => {
-                let (brave_attempt, tavily_attempt) = tokio::join!(
-                    router_attempt_opt(brave.as_ref(), &call),
-                    router_attempt_opt(tavily.as_ref(), &call),
-                );
+                let listed: Vec<SourceEntry> = self
+                    .config
+                    .verify_providers
+                    .iter()
+                    .filter_map(|name| find(name))
+                    .collect();
+                let attempts =
+                    join_all(listed.iter().map(|entry| router_attempt(entry, &call))).await;
                 let mut successes: Vec<(&'static str, DetailedSearch)> = Vec::new();
-                for attempt in [brave_attempt, tavily_attempt].into_iter().flatten() {
+                for (entry, attempt) in listed.iter().zip(attempts) {
                     match attempt {
-                        (name, Ok(found)) => successes.push((name, found)),
-                        (name, Err(error)) => fallbacks.push(SearchFallback {
-                            provider: name.to_string(),
+                        Ok(found) => successes.push((entry.spec.name, found)),
+                        Err(error) => fallbacks.push(SearchFallback {
+                            provider: entry.spec.name.to_string(),
                             error,
                         }),
                     }
                 }
                 if successes.is_empty() {
+                    let rest: Vec<SourceEntry> = active
+                        .iter()
+                        .filter(|entry| {
+                            !listed
+                                .iter()
+                                .any(|asked| asked.spec.name == entry.spec.name)
+                        })
+                        .cloned()
+                        .collect();
                     router_first_hit(&rest, &call, &mut fallbacks).await
                 } else {
                     let label = if successes.len() > 1 {
@@ -1449,7 +1458,8 @@ impl SearchService {
                         .filter_map(|(_, found)| found.answer.clone())
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    let mut merged: Vec<Source> = Vec::new();
+                    merged_names = successes.iter().map(|(name, _)| *name).collect();
+                    let mut lists: Vec<Vec<Source>> = Vec::new();
                     let mut tavily_meta = DetailedSearch::default();
                     for (name, found) in successes {
                         if name == "tavily" {
@@ -1457,8 +1467,9 @@ impl SearchService {
                             tavily_meta.usage = found.usage;
                             tavily_meta.images = found.images;
                         }
-                        merged = merge_sources(merged, found.sources);
+                        lists.push(found.sources);
                     }
+                    let mut merged = interleave_sources(lists);
                     merged.truncate(max_results);
                     Some((
                         label,
@@ -1484,7 +1495,7 @@ impl SearchService {
         };
 
         let served_names: Vec<&str> = if provider_label == "mixed" {
-            vec!["brave", "tavily"]
+            merged_names
         } else {
             vec![provider_label.as_str()]
         };
@@ -2704,14 +2715,12 @@ impl SearchService {
         let active = self.active_sources();
         let active_names: Vec<&'static str> = active.iter().map(|e| e.spec.name).collect();
         let has = |name: &str| active_names.contains(&name);
+        let verify = &self.config.verify_providers;
+        let parallel: Vec<&String> = verify.iter().filter(|name| has(name)).collect();
         let rest: Vec<&'static str> = active_names
             .iter()
             .copied()
-            .filter(|name| !matches!(*name, "brave" | "tavily"))
-            .collect();
-        let parallel: Vec<&'static str> = ["brave", "tavily"]
-            .into_iter()
-            .filter(|name| has(name))
+            .filter(|name| !verify.iter().any(|listed| listed == name))
             .collect();
         let web_search = match self.config.search_engine {
             SearchEngine::Brave => serde_json::json!({
@@ -3705,14 +3714,6 @@ async fn router_attempt(
 
 /// [`router_attempt`] for an optional provider, tagged with its name; `None`
 /// when the provider is not configured.
-async fn router_attempt_opt(
-    entry: Option<&SourceEntry>,
-    call: &RouterCall<'_>,
-) -> Option<(&'static str, std::result::Result<DetailedSearch, String>)> {
-    let entry = entry?;
-    Some((entry.spec.name, router_attempt(entry, call).await))
-}
-
 /// Try `order` in sequence; the first provider with a usable result serves.
 /// Every provider tried before it lands in `fallbacks`.
 async fn router_first_hit(
@@ -6850,9 +6851,118 @@ mod router_tests {
                 "https://t.example/"
             ]
         );
-        // The shared URL keeps the provider that returned it first.
-        assert_eq!(out.sources[1].provider, "brave");
+        // The shared URL keeps the provider that ranked it higher.
+        assert_eq!(out.sources[1].provider, "tavily");
         assert!(out.notice.is_none());
+    }
+
+    // Regression: results used to be concatenated and then cut, so a full
+    // first provider pushed every result of the second one out.
+    #[tokio::test]
+    async fn verify_keeps_results_from_every_provider_within_max_results() {
+        let brave = Scripted::ok(
+            "brave",
+            vec![
+                "https://b1.example/",
+                "https://b2.example/",
+                "https://b3.example/",
+                "https://b4.example/",
+                "https://b5.example/",
+            ],
+        );
+        let tavily = Scripted::ok(
+            "tavily",
+            vec![
+                "https://t1.example/",
+                "https://t2.example/",
+                "https://t3.example/",
+                "https://t4.example/",
+                "https://t5.example/",
+            ],
+        );
+        let svc = router_service(vec![(&BRAVE_SPEC, brave), (&TAVILY_SPEC, tavily)]);
+
+        let mut request = input(Some("verify"));
+        request.max_results = Some(5);
+        let out = svc.web_search(request).await.expect("search");
+
+        let urls: Vec<&str> = out.sources.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://b1.example/",
+                "https://t1.example/",
+                "https://b2.example/",
+                "https://t2.example/",
+                "https://b3.example/"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_asks_every_listed_provider_once_and_no_other() {
+        let brave = Scripted::ok("brave", vec!["https://b.example/"]);
+        let tavily = Scripted::ok("tavily", vec!["https://t.example/"]);
+        let exa = Scripted::failing("exa", "down");
+        let keenable = Scripted::ok("keenable", vec!["https://k.example/"]);
+        let svc = router_service_with(
+            &[("LLM_SEARCH_VERIFY_PROVIDERS", "keenable,exa,brave")],
+            vec![
+                (&TAVILY_SPEC, tavily.clone()),
+                (&EXA_SPEC, exa.clone()),
+                (&BRAVE_SPEC, brave.clone()),
+                (&KEENABLE_SPEC, keenable.clone()),
+            ],
+        );
+
+        let mut request = input(Some("verify"));
+        request.hints.country = Some("tw".to_string());
+        let out = svc.web_search(request).await.expect("search");
+
+        for (provider, calls) in [(&brave, 1), (&exa, 1), (&keenable, 1), (&tavily, 0)] {
+            assert_eq!(
+                provider.calls.load(Ordering::SeqCst),
+                calls,
+                "{}",
+                provider.label
+            );
+        }
+        assert_eq!(out.search_provider, "mixed");
+        let urls: Vec<&str> = out.sources.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(urls, ["https://k.example/", "https://b.example/"]);
+        assert_eq!(out.fallbacks.len(), 1);
+        assert_eq!(out.fallbacks[0].provider, "exa");
+        // Warnings name the providers that answered, not a fixed pair.
+        assert!(
+            out.warnings.iter().any(|w| w.starts_with("keenable ")),
+            "{:?}",
+            out.warnings
+        );
+    }
+
+    #[test]
+    fn provider_status_reports_the_verify_list() {
+        let config = Config::from_env_map([
+            ("BRAVE_API_KEY", "brave-key"),
+            ("TAVILY_API_KEY", "tvly-key"),
+            ("KEENABLE_API_KEY", "keen-key"),
+            ("LLM_SEARCH_VERIFY_PROVIDERS", "keenable,exa,brave"),
+        ]);
+        let svc = SearchService::new(config).expect("router mode needs no Grok");
+        assert_eq!(
+            svc.provider_status()["web_search_order"]["verify"],
+            serde_json::json!({ "parallel": ["keenable", "brave"], "then": ["tavily"] })
+        );
+    }
+
+    #[test]
+    fn unknown_name_in_verify_list_is_rejected() {
+        let config = Config::from_env_map([("LLM_SEARCH_VERIFY_PROVIDERS", "brave,serpapi")]);
+        let err = validate_source_providers(&config).expect_err("must reject");
+        assert!(
+            err.to_string().contains("LLM_SEARCH_VERIFY_PROVIDERS"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

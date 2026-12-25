@@ -11,7 +11,7 @@ MCP client
        web_search
          engine brave (default): mode router over providers
            quick / deep  -> ordered chain (LLM_SEARCH_QUICK_ORDER / _DEEP_ORDER)
-           verify        -> Brave + Tavily in parallel, merged
+           verify        -> LLM_SEARCH_VERIFY_PROVIDERS in parallel, merged
            research      -> Tavily Research (also on engine grok)
          engine grok: Grok answer + source chain for extra / fallback sources
            protocol responses        -> src/providers/grok.rs
@@ -40,7 +40,7 @@ MCP client
 
 - **quick** — default order Brave, Tavily, then the rest of the source chain. The first provider with results serves the response.
 - **deep** — default order Tavily (advanced depth, with an answer and page text), Brave, then the rest of the chain.
-- **verify** — Brave and Tavily in parallel, merged and deduplicated (`search_provider: "mixed"` when both answered); the rest of the chain only if both fail.
+- **verify** — the providers in `LLM_SEARCH_VERIFY_PROVIDERS` (default Brave and Tavily) in parallel, merged round-robin by rank and deduplicated (`search_provider: "mixed"` when more than one answered); the rest of the chain only if all of them fail.
 - **research** — starts (or, with `research_id`, resumes) a Tavily Research task and polls it (2 s growing ×1.5 to 10 s) up to the wait limit; past the limit it returns the task id and status instead of failing.
 
 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` reorder quick and deep: listed providers first, unlisted configured ones behind them in the default order. Parameters never change the order.
