@@ -5,6 +5,7 @@
 用 Rust 寫的網路搜尋與網頁抓取 MCP Server，專為 AI coding agent（Claude Code、Codex 等）設計。
 
 - **聰明的搜尋路由**：依照查詢模式自動在 Brave 與 Tavily 之間切換——一般快速查詢、深度讀內文、交叉驗證，或是產出完整研究報告都可以。兩家都掛掉時會依序備援到 Exa、TinyFish、Firecrawl、Keenable；想切回 Grok 直接幫你整理答案，也只要改一個環境變數。
+- **用哪一家由你決定**：每種模式要用的服務都可以自己設定，研究報告可選 Tavily、Exa、TinyFish、Firecrawl、Brave 或 Grok。只想臨時換一次，直接寫 `--quick exa` 或 `--research tinyfish`。
 - **免 Key 專屬解析 + 多層備援抓網頁**：GitHub（issue / PR / release）、StackExchange、arXiv、Wikipedia 內建專門解析器，完全不需要 API Key。其他一般網頁則依序走 Tavily → Exa → TinyFish → Firecrawl → Keenable，誰先抓到內容就回傳誰。
 - **來源可追溯、金鑰不外洩**：每筆搜尋結果都附 `source_log` 編號（`src_001` 等），抓取的網頁會帶 SHA-256 `content_hash` 與 `extracted_at` 時間戳；動用到備援服務時會在 `fallbacks` 與 `notice` 明確告知；所有回傳內容與錯誤訊息都會自動遮蔽 API Key。
 
@@ -104,7 +105,7 @@ TAVILY_API_KEY = ""
 
 | 環境變數 | 預設值 | 說明 |
 |---|---|---|
-| `LLM_SEARCH_PROVIDER` | `brave` | `web_search` 使用的引擎。`brave` 為 Brave / Tavily 路由；`grok` 為 Grok 直接寫答案加來源（此模式下會忽略 `mode`）。填錯值會發出警告並退回 `brave`。 |
+| `LLM_SEARCH_PROVIDER` | `brave` | `web_search` 使用的引擎。`brave` 為 Brave / Tavily 路由；`grok` 為 Grok 直接寫答案加來源（會忽略 `mode`，但 `research` 和有指定 `providers` 的呼叫除外）。填錯值會發出警告並退回 `brave`。 |
 | `LLM_SEARCH_QUICK_ORDER` | `brave, tavily, exa, tinyfish, firecrawl, keenable` | `mode=quick` 的服務順序，可寫 `a,b,c` 或 `[a, b, c]`。列出的服務照清單排在前面，沒列到的照預設順序接在後面。 |
 | `LLM_SEARCH_DEEP_ORDER` | `tavily, brave, exa, tinyfish, firecrawl, keenable` | `mode=deep` 的服務順序，規則同上。 |
 | `LLM_SEARCH_VERIFY_PROVIDERS` | `brave, tavily` | `mode=verify` 同時查詢的服務，可寫一家或多家。只會查清單裡的，全部失敗時才用其他已設定的服務。 |
@@ -119,21 +120,21 @@ TAVILY_API_KEY = ""
 
 | 環境變數 | 說明 |
 |---|---|
-| `EXA_API_KEY` | Exa — 語意搜尋（支援原生日期與網域篩選）及網頁抓取。 |
+| `EXA_API_KEY` | Exa — 語意搜尋（支援原生日期與網域篩選）、網頁抓取與研究報告。 |
 | `KEENABLE_API_KEY` | Keenable — 語意搜尋（支援原生日期與網域篩選）及網頁抓取。 |
-| `TINYFISH_API_KEY` | TinyFish — 搜尋與可執行 JavaScript 的網頁抓取。 |
-| `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL` | Firecrawl — 搜尋與抓網頁的最後一層備援。 |
+| `TINYFISH_API_KEY` | TinyFish — 搜尋、可執行 JavaScript 的網頁抓取與研究報告。 |
+| `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL` | Firecrawl — 搜尋與抓網頁的最後一層備援，也能產出研究報告。 |
 | `GITHUB_TOKEN` | 提高內建 GitHub 解析器的 API 額度，並允許讀取私有 repo。 |
-| `LLM_SEARCH_SOURCE_PROVIDERS` | 要使用的服務，兩種引擎都會讀，可寫 `a,b,c` 或 `[a, b, c]`（預設：所有已設定的服務，依 `tavily, exa, tinyfish, firecrawl, brave, keenable` 排序）。引擎 `brave`：沒列出的服務不會用到，清單也決定 Brave、Tavily 之後的備援順序（整個模式的順序用 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` 調整）。引擎 `grok`：決定補充來源的順序。 |
+| `LLM_SEARCH_SOURCE_PROVIDERS` | 要使用的服務，兩種引擎都會讀，可寫 `a,b,c` 或 `[a, b, c]`（預設：所有已設定的服務，依 `tavily, exa, tinyfish, firecrawl, brave, keenable` 排序）。引擎 `brave`：沒列出的服務只有在 `LLM_SEARCH_RESEARCH_PROVIDERS` 或呼叫時的 `providers` 點名才會用到，清單也決定 Brave、Tavily 之後的備援順序（整個模式的順序用 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` 調整）。引擎 `grok`：決定補充來源的順序。 |
 
-### Grok 引擎（僅在 `LLM_SEARCH_PROVIDER=grok` 時需要）
+### Grok（僅在 `LLM_SEARCH_PROVIDER=grok` 或用 `grok` 做 `research` 時需要）
 
 | 環境變數 | 預設值 | 說明 |
 |---|---|---|
 | `GROK_SEARCH_API_KEY` | — | `GROK_SEARCH_URL` 那個 gateway 的 API Key。 |
 | `GROK_SEARCH_URL` | `https://api.x.ai` | Gateway 網址（xAI，或任何支援 `GROK_SEARCH_PROTOCOL` 格式的 gateway）。 |
-| `GROK_SEARCH_MODEL` | `grok-4-1-fast-reasoning` | 使用的模型名稱。 |
-| `GROK_SEARCH_PROTOCOL` | `responses` | `GROK_SEARCH_URL` 使用的 API 格式：`responses`（`/v1/responses`）或 `chat_completions`（`/v1/chat/completions`）。key 和模型一樣用 `GROK_SEARCH_API_KEY` / `GROK_SEARCH_MODEL`。只在本機（stdio）生效；遠端 HTTP 模式固定用 `responses`。 |
+| `GROK_SEARCH_MODEL` | `grok-4-1-fast-reasoning` | 使用的模型名稱。`research` 固定用 `grok-4.20-multi-agent`。 |
+| `GROK_SEARCH_PROTOCOL` | `responses` | `GROK_SEARCH_URL` 使用的 API 格式：`responses`（`/v1/responses`）或 `chat_completions`（`/v1/chat/completions`）。key 和模型一樣用 `GROK_SEARCH_API_KEY` / `GROK_SEARCH_MODEL`。`research` 需要 `responses`。只在本機（stdio）生效；遠端 HTTP 模式固定用 `responses`。 |
 | `GROK_SEARCH_EXTRA_SOURCES` | `3` | Grok 答案之外額外補充的來源數量。 |
 
 Grok 也支援 OAuth 登入（執行 `llm-search login` / `status` / `logout` 並設定 `GROK_SEARCH_AUTH_MODE=oauth`）。這個機制沿用自上游專案，可能違反 xAI 使用條款，使用前請自行評估風險。

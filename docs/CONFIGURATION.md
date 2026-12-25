@@ -63,7 +63,7 @@ claude mcp add --transport http llm-search https://<host>/mcp \
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_SEARCH_PROVIDER` | `brave` | Engine for `web_search`. `brave`: route across search providers by `mode`. `grok`: the Grok engine writes the answer and the source chain adds sources (`mode` is ignored, except `research`). Unknown values log a warning and use `brave`. |
+| `LLM_SEARCH_PROVIDER` | `brave` | Engine for `web_search`. `brave`: route across search providers by `mode`. `grok`: the Grok engine writes the answer and the source chain adds sources (`mode` is ignored, except `research` or when the call names `providers`). Unknown values log a warning and use `brave`. |
 | `LLM_SEARCH_QUICK_ORDER` | unset | `mode=quick` provider order, as `a,b,c` or `[a, b, c]`. Listed providers go first in that order; unlisted configured ones follow in the default order (Brave, Tavily, then the source chain). Listed but unconfigured providers are skipped. Unknown names fail at startup. |
 | `LLM_SEARCH_DEEP_ORDER` | unset | Same for `mode=deep` (default Tavily, Brave, then the source chain). |
 | `LLM_SEARCH_VERIFY_PROVIDERS` | `brave,tavily` | Providers `mode=verify` asks in parallel, as one name, `a,b,c` or `[a, b, c]`. Only these are asked; the rest of the chain is used when all of them fail. Unconfigured providers are skipped, unknown names fail at startup. |
@@ -202,7 +202,7 @@ The source chain is the ordered list of configured providers. Search fallback (a
 
 | Variable | Default | Description |
 |---|---|---|
-| `LLM_SEARCH_SOURCE_PROVIDERS` | unset | The providers to use and their chain order, as `a,b,c` or `[a, b, c]` (valid names: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`, `keenable`). Providers left out are not used by either engine. Unset = every configured provider in the order `tavily, exa, tinyfish, firecrawl, brave, keenable`. Unknown names fail at startup. |
+| `LLM_SEARCH_SOURCE_PROVIDERS` | unset | The providers to use and their chain order, as `a,b,c` or `[a, b, c]` (valid names: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`, `keenable`). Providers left out are used only when `LLM_SEARCH_RESEARCH_PROVIDERS` or a call's `providers` names them. Unset = every configured provider in the order `tavily, exa, tinyfish, firecrawl, brave, keenable`. Unknown names fail at startup. |
 
 **Providers and specialist extractors are different things.** A provider (Brave, Tavily, Exa, TinyFish, Firecrawl, Keenable) is an external service behind an API key. A specialist extractor (GitHub, StackExchange, arXiv, Wikipedia) is a key-free parser for one family of URLs; it is never configured and never part of the chain. With **no provider configured**, `web_fetch` still reads those four families and fails on every other URL.
 
