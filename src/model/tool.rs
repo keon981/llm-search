@@ -7,6 +7,10 @@ use crate::sources::SourceType;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WebSearchInput {
     pub query: String,
+    /// Goal this search serves, forwarded unchanged to providers that take
+    /// one (Exa). The tool schema requires it; calls without it still work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
     pub platform: Option<String>,
     pub model: Option<String>,
     pub extra_sources: Option<usize>,

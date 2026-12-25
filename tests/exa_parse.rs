@@ -13,7 +13,7 @@ fn search_body_carries_native_domain_and_date_filters() {
         ..SearchFilters::default()
     };
     // 2026-08-02T00:00:00Z = 1785628800; 30 days earlier is 2026-07-03.
-    let body = exa_search_request_body("LLM eval papers", 5, &filters, 1_785_628_800);
+    let body = exa_search_request_body("LLM eval papers", None, 5, &filters, 1_785_628_800);
     assert_eq!(body["query"], "LLM eval papers");
     assert_eq!(body["numResults"], 5);
     assert_eq!(body["includeDomains"], json!(["arxiv.org"]));
@@ -23,14 +23,26 @@ fn search_body_carries_native_domain_and_date_filters() {
 
 #[test]
 fn search_body_omits_absent_filters_and_clamps_num_results() {
-    let body = exa_search_request_body("q", 0, &SearchFilters::default(), 1_785_628_800);
+    let body = exa_search_request_body("q", None, 0, &SearchFilters::default(), 1_785_628_800);
     assert_eq!(body["numResults"], 1);
     assert!(body.get("includeDomains").is_none());
     assert!(body.get("excludeDomains").is_none());
     assert!(body.get("startPublishedDate").is_none());
 
-    let body = exa_search_request_body("q", 500, &SearchFilters::default(), 1_785_628_800);
+    let body = exa_search_request_body("q", None, 500, &SearchFilters::default(), 1_785_628_800);
     assert_eq!(body["numResults"], 100);
+}
+
+#[test]
+fn search_body_asks_for_highlights_and_passes_objective_unchanged() {
+    let filters = SearchFilters::default();
+    let body = exa_search_request_body("q", None, 5, &filters, 0);
+    assert_eq!(body["contents"], json!({ "highlights": true }));
+    assert!(body.get("objective").is_none());
+
+    let objective = " Rank official docs first.\nExclude forums. ";
+    let body = exa_search_request_body("q", Some(objective), 5, &filters, 0);
+    assert_eq!(body["objective"], objective);
 }
 
 #[test]
@@ -64,20 +76,27 @@ fn search_results_parse_metadata() {
                 "url": "https://arxiv.org/pdf/2307.06435.pdf",
                 "publishedDate": "2023-11-16T01:36:32.547Z",
                 "author": "Humza Naveed",
-                "id": "https://arxiv.org/abs/2307.06435"
+                "id": "https://arxiv.org/abs/2307.06435",
+                "highlights": ["First excerpt.", " ", "Second excerpt."]
             },
+            { "url": "https://no-highlights.example/", "highlights": [] },
             { "id": "no-url-dropped" }
         ],
         "requestId": "abc"
     });
     let sources = normalize_exa_results(&raw);
-    assert_eq!(sources.len(), 1);
+    assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].url, "https://arxiv.org/pdf/2307.06435.pdf");
     assert_eq!(sources[0].provider, "exa");
     assert_eq!(
         sources[0].published_date.as_deref(),
         Some("2023-11-16T01:36:32.547Z")
     );
+    assert_eq!(
+        sources[0].description.as_deref(),
+        Some("First excerpt.\n[...]\nSecond excerpt.")
+    );
+    assert_eq!(sources[1].description, None);
 }
 
 #[test]
@@ -122,7 +141,7 @@ fn exa_body_maps_absolute_window_bounds() {
         end_date: Some("2026-01-31".to_string()),
         ..SearchFilters::default()
     };
-    let body = exa_search_request_body("q", 5, &filters, 0);
+    let body = exa_search_request_body("q", None, 5, &filters, 0);
     assert_eq!(body["startPublishedDate"], "2026-01-01T00:00:00.000Z");
     assert_eq!(body["endPublishedDate"], "2026-01-31T23:59:59.999Z");
 }

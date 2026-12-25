@@ -83,6 +83,7 @@ TAVILY_API_KEY = ""
 如果 Brave 與 Tavily 都失敗，會依序退回使用 **Exa → TinyFish → Firecrawl**。以上是 `quick` / `deep` 的預設順序，可以用 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` 調整（見[搜尋引擎](#搜尋引擎)）；`provider_status` 會顯示實際使用的順序。
 
 幾個使用上值得注意的細節：
+- **`objective`（必填）**：這次搜尋的目的——哪些文件該排前面、哪些要排除、要從中取得哪些事實。內容會原樣傳給 Exa（上限 4,096 字元），其他服務會忽略。舊版用戶端沒帶這個欄位時仍可正常搜尋。
 - **時間篩選**：`recency_days`、`time_range`、`start_date` / `end_date` 三選一，在 Brave、Tavily 與 Exa 上都是嚴格的日期過濾。TinyFish 只支援起始日期，因此有帶 `end_date` 時會自動跳過 TinyFish。
 - **Tavily 專屬參數**：像 `topic`、`search_depth`、`chunks_per_source`、`include_answer`、`include_raw_content`、`include_images`、`include_domains_mode` 這些參數，只在實際由 Tavily 回應時才會生效（`deep`、`verify` 或備援時）；其他情況會被忽略並在 `warnings` 裡註明。
 - **耗時較長的研究報告（`mode=research`）**：預設會等待報告完成（`mini` 上限 300 秒、`pro` / `auto` 上限 900 秒，可用 `LLM_SEARCH_RESEARCH_MAX_WAIT_SECONDS` 調整）。超時未完成時會先回傳 `research_id` 與目前進度，之後帶著該 `research_id` 再呼叫一次即可接著等。支援 `research_model`、`output_schema`、`citation_format`、`output_length`；另外研究模式下的 `include_domains` 是「優先參考」（上限 20 個網域），不是硬性過濾。

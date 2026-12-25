@@ -287,7 +287,22 @@ impl SourceProvider for ExaProvider {
         max_results: usize,
         filters: &SearchFilters,
     ) -> Result<Vec<Source>> {
-        self.search(query, max_results, filters).await
+        self.search(query, None, max_results, filters).await
+    }
+
+    async fn search_detailed(
+        &self,
+        query: &str,
+        max_results: usize,
+        filters: &SearchFilters,
+        options: &SearchOptions,
+    ) -> Result<DetailedSearch> {
+        Ok(DetailedSearch {
+            sources: self
+                .search(query, options.objective.as_deref(), max_results, filters)
+                .await?,
+            ..DetailedSearch::default()
+        })
     }
 
     async fn fetch(&self, url: &str) -> Result<FetchedPage> {
@@ -297,7 +312,7 @@ impl SourceProvider for ExaProvider {
     async fn map(&self, url: &str, max_results: usize) -> Result<Vec<Source>> {
         // No native site-map endpoint; a search on the URL is the closest
         // discovery primitive (mirrors the Firecrawl impl above).
-        self.search(url, max_results, &SearchFilters::default())
+        self.search(url, None, max_results, &SearchFilters::default())
             .await
     }
 }
@@ -1151,8 +1166,13 @@ impl SearchService {
         let request = self.build_search_request(&input, &[]);
 
         let grok_future = ai.search(&request);
-        let speculative_future =
-            self.fetch_raw_extra_sources(&input.query, speculative_count, &filters, deadline);
+        let speculative_future = self.fetch_raw_extra_sources(
+            &input.query,
+            input.objective.as_deref(),
+            speculative_count,
+            &filters,
+            deadline,
+        );
         let (grok_result, raw) = tokio::join!(grok_future, speculative_future);
 
         let response = match grok_result {
@@ -1308,6 +1328,7 @@ impl SearchService {
 
         let call = RouterCall {
             query: &query,
+            objective: input.objective.as_deref(),
             max_results,
             filters: &filters,
             mode,
@@ -1509,6 +1530,7 @@ impl SearchService {
     async fn fetch_raw_extra_sources(
         &self,
         query: &str,
+        objective: Option<&str>,
         count: usize,
         filters: &SearchFilters,
         deadline: tokio::time::Instant,
@@ -1518,6 +1540,10 @@ impl SearchService {
                 "source fan-out disabled (extra_sources and fallback_sources are both 0)",
             )]);
         }
+        let options = SearchOptions {
+            objective: objective.map(str::to_string),
+            ..SearchOptions::default()
+        };
         let mut notes = Vec::new();
         for slot in self.source_slots.iter() {
             match slot {
@@ -1540,7 +1566,9 @@ impl SearchService {
                     // the configured budget by its length.
                     let attempt = tokio::time::timeout_at(
                         deadline,
-                        entry.provider.search_sources(query, count, filters),
+                        entry
+                            .provider
+                            .search_detailed(query, count, filters, &options),
                     )
                     .await;
                     let outcome = match attempt {
@@ -1555,7 +1583,7 @@ impl SearchService {
                         }
                     };
                     match outcome {
-                        Ok(sources) => match usable_or_note(name, sources) {
+                        Ok(found) => match usable_or_note(name, found.sources) {
                             Ok(usable) => {
                                 if !notes.is_empty() {
                                     eprintln!(
@@ -3526,6 +3554,7 @@ fn router_options_for(
 /// Everything one router-mode search needs, shared by every attempt.
 struct RouterCall<'a> {
     query: &'a str,
+    objective: Option<&'a str>,
     max_results: usize,
     filters: &'a SearchFilters,
     mode: RouterMode,
@@ -3546,7 +3575,8 @@ async fn router_attempt(
             "skipped (request carries domain/recency filters, which {name} cannot honor)"
         ));
     }
-    let options = router_options_for(name, call.mode, call.hints, call.tavily);
+    let mut options = router_options_for(name, call.mode, call.hints, call.tavily);
+    options.objective = call.objective.map(str::to_string);
     let attempt = tokio::time::timeout_at(
         call.deadline,
         entry
@@ -6638,6 +6668,35 @@ mod router_tests {
             out.warnings
         );
         assert!(!out.warnings.iter().any(|w| w.contains("Tavily-only")));
+    }
+
+    #[tokio::test]
+    async fn objective_reaches_the_provider_in_both_engines_without_a_warning() {
+        let goal = "Rank official docs first.";
+        let seen = |provider: &Scripted| {
+            let options = provider.seen_options.lock().unwrap().clone();
+            options.expect("options").objective
+        };
+
+        let exa = Scripted::ok("exa", vec!["https://e.example/"]);
+        let svc = router_service(vec![(&EXA_SPEC, exa.clone())]);
+        let out = svc
+            .web_search(WebSearchInput {
+                objective: Some(goal.to_string()),
+                ..input(None)
+            })
+            .await
+            .expect("search");
+        assert_eq!(seen(&exa).as_deref(), Some(goal));
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+
+        // The Grok engine takes its supplemental sources from the same chain.
+        let exa = Scripted::ok("exa", vec!["https://e.example/"]);
+        let svc = router_service(vec![(&EXA_SPEC, exa.clone())]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        svc.fetch_raw_extra_sources("q", Some(goal), 1, &SearchFilters::default(), deadline)
+            .await;
+        assert_eq!(seen(&exa).as_deref(), Some(goal));
     }
 
     #[tokio::test]

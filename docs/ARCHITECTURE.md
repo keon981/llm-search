@@ -45,12 +45,13 @@ MCP client
 
 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` reorder quick and deep: listed providers first, unlisted configured ones behind them in the default order. Parameters never change the order.
 
-Request parameters come in three kinds:
+Request parameters come in four kinds:
 
 | Kind | Examples | Provider that cannot honor it |
 |---|---|---|
 | Strict filter | date window, `include_domains` / `exclude_domains` | Skipped for this request |
 | Hint | `country`, `language`, `safe_search`, `exact_match` | Ignores it; `warnings` says so |
+| Goal | `objective` (required by the tool schema; only Exa uses it) | Ignores it without a warning, because every search carries one |
 | Tavily-only | `topic`, `search_depth`, `include_answer`, … | Applied only when Tavily serves; otherwise listed in `warnings` |
 
 ## Engine `grok`

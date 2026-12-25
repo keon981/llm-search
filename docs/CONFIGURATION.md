@@ -165,6 +165,8 @@ Semantic (embeddings-first) search with native domain and published-date filters
 | `EXA_API_URL` | `https://api.exa.ai` | Exa API base URL. |
 | `EXA_ENABLED` | `true` | Set to `false` to disable Exa even if a key is configured. |
 
+Every search requests `contents.highlights`, so each result's `description` carries Exa's excerpts from the page (separate excerpts are joined by a `[...]` line). The tool's `objective` is sent unchanged with the query.
+
 ## Source chain
 
 The source chain is the ordered list of configured providers. Search fallback (after Brave and Tavily in `quick` / `deep`, or after Grok in the Grok engine) and generic `web_fetch` walk it in order; the first provider with usable output wins. Providers that cannot honor a filter are skipped for that request. The whole walk shares one deadline (`LLM_SEARCH_TIMEOUT_SECONDS`), so a slow provider cannot multiply the budget by the chain length.

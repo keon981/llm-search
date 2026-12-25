@@ -24,6 +24,10 @@ const AUTH_HEADER: &str = "x-api-key";
 /// Exa's public `numResults` ceiling.
 const MAX_NUM_RESULTS: usize = 100;
 
+/// Marks the gap between two excerpts of one page, so they are not read (or
+/// quoted) as continuous text.
+const HIGHLIGHT_SEPARATOR: &str = "\n[...]\n";
+
 #[derive(Clone)]
 pub struct ExaProvider {
     client: Client,
@@ -57,10 +61,12 @@ impl ExaProvider {
     pub async fn search(
         &self,
         query: &str,
+        objective: Option<&str>,
         max_results: usize,
         filters: &SearchFilters,
     ) -> Result<Vec<Source>> {
-        let body = exa_search_request_body(query, max_results, filters, now_unix_seconds());
+        let body =
+            exa_search_request_body(query, objective, max_results, filters, now_unix_seconds());
         let raw = post_json_with_header_auth(
             &self.client,
             &self.endpoint("search"),
@@ -92,11 +98,13 @@ fn now_unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-/// Search body without contents options: results carry metadata only
-/// (title/url/publishedDate), keeping per-call cost at the base search rate —
-/// inline page text comes from the shared enrichment pipeline, not from Exa.
+/// Search body with `contents.highlights`: without `contents` Exa returns
+/// metadata only (title/url/publishedDate). Bare `true` lets Exa size each
+/// excerpt; full page text still comes from the shared enrichment pipeline.
+/// `objective` is the goal behind the query and is sent unchanged.
 pub fn exa_search_request_body(
     query: &str,
+    objective: Option<&str>,
     max_results: usize,
     filters: &SearchFilters,
     now_unix: u64,
@@ -104,8 +112,12 @@ pub fn exa_search_request_body(
     let mut body = json!({
         "query": query,
         "numResults": max_results.clamp(1, MAX_NUM_RESULTS),
+        "contents": { "highlights": true },
     });
     let object = body.as_object_mut().expect("literal object");
+    if let Some(objective) = objective {
+        object.insert("objective".into(), json!(objective));
+    }
     if !filters.include_domains.is_empty() {
         object.insert("includeDomains".into(), json!(filters.include_domains));
     }
@@ -171,8 +183,17 @@ pub fn normalize_exa_results(raw: &Value) -> Vec<Source> {
             if let Some(title) = item.get("title").and_then(Value::as_str) {
                 source = source.with_title(title);
             }
-            if let Some(summary) = item.get("summary").and_then(Value::as_str) {
-                source = source.with_description(summary);
+            let highlights: Vec<&str> = item
+                .get("highlights")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .collect();
+            if !highlights.is_empty() {
+                source = source.with_description(highlights.join(HIGHLIGHT_SEPARATOR));
             }
             if let Some(date) = item.get("publishedDate").and_then(Value::as_str) {
                 source = source.with_published_date(date);

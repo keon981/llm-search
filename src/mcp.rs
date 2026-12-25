@@ -110,12 +110,12 @@ llm-search: live web search and page reading with source provenance.\n\
 \n\
 Pick the tool:\n\
 - Have a URL -> web_fetch (url, or urls for up to 20 pages). Do not search for a page you can fetch.\n\
-- Need sources or current facts -> web_search.\n\
+- Call web_search before answering unless you're certain the answer can't have changed since your training cutoff.\n\
 - Know the site but not the page -> web_map, then web_fetch the right URL.\n\
 - Need many pages of one site section -> web_crawl (local runs write a file; read it in parts).\n\
 - User asks for research or a report -> web_search mode=research with a full task description (never on your own; it is slow and costly).\n\
 - Re-read sources from an earlier web_search -> get_sources with its session_id (no new search or quota).\n\
-- Setup check or repeated failures -> provider_status first (free); doctor makes live calls and uses quota.\n\
+- Setup check or repeated failures -> provider_status first (free); doctor uses quota.\n\
 \n\
 web_search modes (quick/deep/verify need engine brave; research runs on any):\n\
 - quick (default): cheapest. Discovery, docs, URLs, news.\n\
@@ -126,7 +126,7 @@ Queries:\n\
 - Write the keywords a matching page would contain (official names, versions, exact error text), not a full question and not the answer you expect.\n\
 - Split a multi-part question into one search per part; issue independent searches in parallel.\n\
 - Narrow with recency_days or time_range/start_date/end_date, include_domains and exclude_domains instead of writing dates or site: into the query.\n\
-- Tavily-only options (topic, search_depth, include_answer, ...) apply only when Tavily serves; warnings say when they were ignored.\n\
+- Tavily-only options (topic, search_depth, ...) apply only when Tavily serves; warnings list ignored ones.\n\
 \n\
 Results:\n\
 - Cite sources by source_id (src_001). A provider-written answer is a summary to check against sources, never a source itself.\n\
@@ -275,6 +275,7 @@ async fn call_tool(service: &SearchService, name: &str, args: Value) -> Result<V
             )?;
             let input = WebSearchInput {
                 query: query.to_string(),
+                objective: ext.objective,
                 // model/platform are intentionally NOT read from tool input: the
                 // calling client's LLM must not choose the Grok model or focus
                 // platform (issue #15) — it hallucinates names like `grok-4` that
@@ -410,9 +411,10 @@ fn tools_list() -> Value {
                 "description": "Search the live web. Use for discovery and current facts when you do not have a URL; if the user gave an exact URL, call web_fetch on it first. The server's engine (LLM_SEARCH_PROVIDER) decides the pipeline: `brave` (default) routes Brave / Tavily by `mode` — quick (default): Brave first, Tavily fallback, for broad discovery, docs, URLs, news; deep: Tavily advanced first with a Tavily answer and inline page text, for research; verify: Brave and Tavily in parallel, merged, for important claims that need cross-checking. `grok` returns a Grok-written answer plus sources (mode is ignored). Tavily-only parameters apply only when Tavily serves (deep, verify, or quick after a Brave failure); otherwise `warnings` lists them as ignored. Every result has `source_log` (cite sources by `source_id`, e.g. src_001). When `notice` is present a fallback provider served the result: say so in your answer. When truncated=true, recover trimmed text via web_fetch or get_sources.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["query"],
+                    "required": ["query", "objective"],
                     "properties": {
                         "query": { "type": "string", "description": "Search keywords; for mode=research a full task description. Pass an empty string when resuming with research_id." },
+                        "objective": { "type": "string", "maxLength": crate::tool_params::MAX_OBJECTIVE_CHARS, "description": "Goal for this search turn; say which documents should rank first, which should be excluded, and what specific facts or figures to pull from them." },
                         "mode": {
                             "type": "string",
                             "enum": ["quick", "deep", "verify", "research"],
@@ -1024,6 +1026,27 @@ mod tests {
             props.contains_key("response_format"),
             "response_format must remain: {props:?}"
         );
+    }
+
+    #[test]
+    fn web_search_schema_requires_objective() {
+        let listed = tools_list();
+        let web_search = listed["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|t| t["name"] == "web_search")
+            .expect("web_search tool present");
+        let schema = &web_search["inputSchema"];
+        assert_eq!(schema["required"], json!(["query", "objective"]));
+        // Exa asks for this wording verbatim.
+        assert_eq!(
+            schema["properties"]["objective"]["description"],
+            "Goal for this search turn; say which documents should rank first, which should be excluded, and what specific facts or figures to pull from them."
+        );
+        assert!(SERVER_INSTRUCTIONS.contains(
+            "Call web_search before answering unless you're certain the answer can't have changed since your training cutoff."
+        ));
     }
 
     /// Drive the serve loop over in-memory buffers instead of process stdio,
