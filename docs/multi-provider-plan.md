@@ -16,7 +16,7 @@
 |---|---|---|
 | 1（完成） | 支援 Keenable | 行為不變 |
 | 2（完成） | `verify` 可設多家，預設 `brave`、`tavily` | 家數不變，修正來源被截掉的 bug |
-| 3 | `research` 可設一家或多家，預設 `tavily` | 行為不變 |
+| 3（完成） | `research` 可設一家或多家，預設 `tavily` | 行為不變 |
 | 4 | 單次呼叫臨時換家（`--quick exa`） | 行為不變 |
 
 每個迭代完成並通過檢查後 commit 一次，都在 `feat/exa/highlights-objective` 分支上。

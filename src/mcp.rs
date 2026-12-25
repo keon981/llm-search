@@ -418,9 +418,9 @@ fn tools_list() -> Value {
                         "mode": {
                             "type": "string",
                             "enum": ["quick", "deep", "verify", "research"],
-                            "description": "quick = Brave then Tavily (cheapest); deep = Tavily advanced then Brave, with answer and page text (default orders; the operator may reorder them, provider_status shows the live order); verify = several providers in parallel (default Brave + Tavily), merged (costs each one) — these three need engine `brave`. research = Tavily Research report (any engine): ONLY when the user asks for research; query is a full task description, not keywords."
+                            "description": "quick = Brave then Tavily (cheapest); deep = Tavily advanced then Brave, with answer and page text (default orders; the operator may reorder them, provider_status shows the live order); verify = several providers in parallel (default Brave + Tavily), merged (costs each one) — these three need engine `brave`. research = a cited report from the first working provider in the configured list (default Tavily; any engine): ONLY when the user asks for research; query is a full task description, not keywords."
                         },
-                        "research_model": { "type": "string", "enum": ["mini", "pro", "auto"], "description": "mode=research. mini for a narrow question, pro for a broad multi-part topic, auto (default) lets Tavily pick." },
+                        "research_model": { "type": "string", "enum": ["mini", "pro", "auto"], "description": "mode=research. mini for a narrow question, pro for a broad multi-part topic, auto (default) for the rest." },
                         "output_schema": { "type": "object", "description": "mode=research. JSON Schema (with `properties`) for a structured report; content is then that JSON." },
                         "citation_format": { "type": "string", "enum": ["numbered", "mla", "apa", "chicago"], "description": "mode=research. Citation style (default numbered)." },
                         "output_length": { "type": "string", "enum": ["short", "standard", "long"], "description": "mode=research. Report length (default standard)." },

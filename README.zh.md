@@ -53,7 +53,7 @@ BRAVE_API_KEY = ""
 TAVILY_API_KEY = ""
 ```
 
-> 只要填 `BRAVE_API_KEY`、`TAVILY_API_KEY`、`EXA_API_KEY`、`TINYFISH_API_KEY`、`FIRECRAWL_API_KEY`、`KEENABLE_API_KEY` **其中一把**就能開始用 `web_search`。Brave 與 Tavily 兩把都填才能發揮完整的路由模式；另外 `web_map`、`web_crawl` 與 `mode=research` 需要 Tavily Key。
+> 只要填 `BRAVE_API_KEY`、`TAVILY_API_KEY`、`EXA_API_KEY`、`TINYFISH_API_KEY`、`FIRECRAWL_API_KEY`、`KEENABLE_API_KEY` **其中一把**就能開始用 `web_search`。Brave 與 Tavily 兩把都填才能發揮完整的路由模式。`web_map`、`web_crawl` 需要 Tavily Key；`mode=research` 預設用 Tavily，可用 `LLM_SEARCH_RESEARCH_PROVIDERS` 改成其他服務。
 
 ---
 
@@ -78,7 +78,7 @@ TAVILY_API_KEY = ""
 | `quick`（預設） | 先走 Brave → 失敗才改用 Tavily | 一般查資料、找文件、看新聞 |
 | `deep` | 先走 Tavily `advanced`（附簡短摘要 + 每頁最多 6,000 字內文）→ 失敗才改用 Brave | 需要讀網頁內文、不只是看搜尋摘要時 |
 | `verify` | 同時查詢 Brave 與 Tavily（或 `LLM_SEARCH_VERIFY_PROVIDERS` 列出的服務），依名次輪流合併並去重 | 查證重要或有爭議的說法（每一家都會扣額度） |
-| `research` | 呼叫 Tavily Research 產出多來源、附引用的研究報告（不限引擎，有 Tavily Key 就能用） | 使用者明確要求做深入研究報告時 |
+| `research` | 依序嘗試 `LLM_SEARCH_RESEARCH_PROVIDERS` 列出的服務，產出多來源的研究報告（預設 Tavily，不限引擎） | 使用者明確要求做深入研究報告時 |
 
 如果 Brave 與 Tavily 都失敗，會依序退回使用 **Exa → TinyFish → Firecrawl → Keenable**。以上是 `quick` / `deep` 的預設順序，可以用 `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` 調整（見[搜尋引擎](#搜尋引擎)）；`provider_status` 會顯示實際使用的順序。
 
@@ -107,6 +107,7 @@ TAVILY_API_KEY = ""
 | `LLM_SEARCH_QUICK_ORDER` | `brave, tavily, exa, tinyfish, firecrawl, keenable` | `mode=quick` 的服務順序，可寫 `a,b,c` 或 `[a, b, c]`。列出的服務照清單排在前面，沒列到的照預設順序接在後面。 |
 | `LLM_SEARCH_DEEP_ORDER` | `tavily, brave, exa, tinyfish, firecrawl, keenable` | `mode=deep` 的服務順序，規則同上。 |
 | `LLM_SEARCH_VERIFY_PROVIDERS` | `brave, tavily` | `mode=verify` 同時查詢的服務，可寫一家或多家。只會查清單裡的，全部失敗時才用其他已設定的服務。 |
+| `LLM_SEARCH_RESEARCH_PROVIDERS` | `tavily` | `mode=research` 依序嘗試的服務，可寫一家或多家：`tavily`、`exa`、`tinyfish`、`firecrawl`、`brave`、`grok`。前一家失敗才換下一家。 |
 | `BRAVE_API_KEY` | — | Brave Search API Key（也接受 `BRAVE_SEARCH_API_KEY`）。 |
 | `BRAVE_API_URL` | `https://api.search.brave.com` | Brave API 網址。 |
 | `BRAVE_ENABLED` | `true` | 設為 `false` 可停用 Brave。 |

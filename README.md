@@ -53,7 +53,7 @@ BRAVE_API_KEY = ""
 TAVILY_API_KEY = ""
 ```
 
-> You only need **one** of `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `TINYFISH_API_KEY`, `FIRECRAWL_API_KEY`, or `KEENABLE_API_KEY` to get started with `web_search`. Adding both Brave and Tavily unlocks the full routing modes, and Tavily is required for `web_map`, `web_crawl`, and `mode=research`.
+> You only need **one** of `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `TINYFISH_API_KEY`, `FIRECRAWL_API_KEY`, or `KEENABLE_API_KEY` to get started with `web_search`. Adding both Brave and Tavily unlocks the full routing modes. `web_map` and `web_crawl` require Tavily; `mode=research` uses Tavily unless `LLM_SEARCH_RESEARCH_PROVIDERS` names others.
 
 ---
 
@@ -78,7 +78,7 @@ When using the default `brave` engine, pick a `mode` based on how thorough you n
 | `quick` *(default)* | Brave first → falls back to Tavily on failure | Everyday lookups, docs, and news |
 | `deep` | Tavily `advanced` (includes a short answer + up to 6,000 chars per page) → falls back to Brave | Research when you need full page context, not just snippets |
 | `verify` | Brave and Tavily in parallel (or the providers in `LLM_SEARCH_VERIFY_PROVIDERS`), merged by rank and deduplicated | Fact-checking or high-stakes claims *(uses quota on each)* |
-| `research` | Tavily Research: multi-source report with citations *(works with any engine; requires Tavily key)* | Dedicated research reports when explicitly requested |
+| `research` | A multi-source report from the providers in `LLM_SEARCH_RESEARCH_PROVIDERS`, tried in order *(default Tavily; works with any engine)* | Dedicated research reports when explicitly requested |
 
 If both Brave and Tavily fail, search falls back through **Exa → TinyFish → Firecrawl → Keenable**. These are the default `quick` / `deep` orders; change them with `LLM_SEARCH_QUICK_ORDER` / `LLM_SEARCH_DEEP_ORDER` (see [Search Engine](#search-engine)). `provider_status` shows the order in effect.
 
@@ -107,6 +107,7 @@ A few useful details:
 | `LLM_SEARCH_QUICK_ORDER` | `brave, tavily, exa, tinyfish, firecrawl, keenable` | Provider order for `mode=quick`. Accepts `a,b,c` or `[a, b, c]`. Listed providers go first in that order; unlisted ones follow in the default order. |
 | `LLM_SEARCH_DEEP_ORDER` | `tavily, brave, exa, tinyfish, firecrawl, keenable` | Provider order for `mode=deep`, same rules. |
 | `LLM_SEARCH_VERIFY_PROVIDERS` | `brave, tavily` | Providers `mode=verify` asks in parallel, as one name or a list. Only these are asked; the others step in when all of them fail. |
+| `LLM_SEARCH_RESEARCH_PROVIDERS` | `tavily` | Providers `mode=research` tries in order, as one name or a list: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`, `grok`. |
 | `BRAVE_API_KEY` | — | Brave Search API key (`BRAVE_SEARCH_API_KEY` is also accepted). |
 | `BRAVE_API_URL` | `https://api.search.brave.com` | Brave API base URL. |
 | `BRAVE_ENABLED` | `true` | Set to `false` to disable Brave. |

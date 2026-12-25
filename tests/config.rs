@@ -764,23 +764,36 @@ fn keenable_reads_env_and_config_file_and_stays_masked() {
 }
 
 #[test]
-fn verify_providers_accept_a_string_or_a_list_everywhere() {
-    let default = Config::from_env_map([("LLM_SEARCH_VERIFY_PROVIDERS", " ")]);
+fn provider_lists_accept_a_string_or_a_list_everywhere() {
+    let default = Config::from_env_map([
+        ("LLM_SEARCH_VERIFY_PROVIDERS", " "),
+        ("LLM_SEARCH_RESEARCH_PROVIDERS", " "),
+    ]);
     assert_eq!(default.verify_providers, ["brave", "tavily"]);
+    assert_eq!(default.research_providers, ["tavily"]);
 
     for (env, toml, expected) in [
         ("exa", r#""exa""#, vec!["exa"]),
         ("exa,brave", r#"["exa", "brave"]"#, vec!["exa", "brave"]),
         (r#"["exa","brave"]"#, r#""exa,brave""#, vec!["exa", "brave"]),
     ] {
-        let cfg = Config::from_env_map([("LLM_SEARCH_VERIFY_PROVIDERS", env)]);
+        let cfg = Config::from_env_map([
+            ("LLM_SEARCH_VERIFY_PROVIDERS", env),
+            ("LLM_SEARCH_RESEARCH_PROVIDERS", env),
+        ]);
         assert_eq!(cfg.verify_providers, expected, "env {env}");
+        assert_eq!(cfg.research_providers, expected, "env {env}");
 
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        fs::write(&path, format!("verify_providers = {toml}\n")).unwrap();
+        fs::write(
+            &path,
+            format!("verify_providers = {toml}\nresearch_providers = {toml}\n"),
+        )
+        .unwrap();
         let cfg = Config::load_from([("LLM_SEARCH_CONFIG", path.to_str().unwrap())]);
         assert_eq!(cfg.config_file_state, ConfigFileState::Loaded);
         assert_eq!(cfg.verify_providers, expected, "toml {toml}");
+        assert_eq!(cfg.research_providers, expected, "toml {toml}");
     }
 }

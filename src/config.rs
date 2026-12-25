@@ -60,6 +60,7 @@ pub struct Config {
     pub firecrawl_enabled: bool,
     pub tinyfish_search_api_url: String,
     pub tinyfish_fetch_api_url: String,
+    pub tinyfish_research_api_url: String,
     pub tinyfish_api_key: Option<String>,
     pub tinyfish_enabled: bool,
     pub exa_api_url: String,
@@ -82,6 +83,9 @@ pub struct Config {
     /// (`LLM_SEARCH_VERIFY_PROVIDERS`). Unlike the orders above, providers
     /// left out are not asked unless every listed one fails.
     pub verify_providers: Vec<String>,
+    /// Providers `mode=research` tries in this order
+    /// (`LLM_SEARCH_RESEARCH_PROVIDERS`). Providers left out are never used.
+    pub research_providers: Vec<String>,
     pub default_extra_sources: usize,
     pub fallback_sources: usize,
     pub fetch_max_chars: Option<usize>,
@@ -184,6 +188,7 @@ impl std::fmt::Debug for Config {
             .field("firecrawl_enabled", &self.firecrawl_enabled)
             .field("tinyfish_search_api_url", &self.tinyfish_search_api_url)
             .field("tinyfish_fetch_api_url", &self.tinyfish_fetch_api_url)
+            .field("tinyfish_research_api_url", &self.tinyfish_research_api_url)
             .field("tinyfish_api_key", &mask(&self.tinyfish_api_key))
             .field("tinyfish_enabled", &self.tinyfish_enabled)
             .field("exa_api_url", &self.exa_api_url)
@@ -196,6 +201,7 @@ impl std::fmt::Debug for Config {
             .field("quick_order", &self.quick_order)
             .field("deep_order", &self.deep_order)
             .field("verify_providers", &self.verify_providers)
+            .field("research_providers", &self.research_providers)
             .field("default_extra_sources", &self.default_extra_sources)
             .field("fallback_sources", &self.fallback_sources)
             .field("fetch_max_chars", &self.fetch_max_chars)
@@ -259,6 +265,7 @@ struct ConfigFile {
     firecrawl_enabled: Option<bool>,
     tinyfish_search_api_url: Option<String>,
     tinyfish_fetch_api_url: Option<String>,
+    tinyfish_research_api_url: Option<String>,
     tinyfish_api_key: Option<String>,
     tinyfish_enabled: Option<bool>,
     exa_api_url: Option<String>,
@@ -271,6 +278,7 @@ struct ConfigFile {
     quick_order: Option<Vec<String>>,
     deep_order: Option<Vec<String>>,
     verify_providers: Option<NameList>,
+    research_providers: Option<NameList>,
     default_extra_sources: Option<usize>,
     fallback_sources: Option<usize>,
     fetch_max_chars: Option<usize>,
@@ -326,6 +334,7 @@ impl ConfigFile {
         );
         insert("TINYFISH_SEARCH_API_URL", self.tinyfish_search_api_url);
         insert("TINYFISH_FETCH_API_URL", self.tinyfish_fetch_api_url);
+        insert("TINYFISH_RESEARCH_API_URL", self.tinyfish_research_api_url);
         insert("TINYFISH_API_KEY", self.tinyfish_api_key);
         insert(
             "TINYFISH_ENABLED",
@@ -355,6 +364,10 @@ impl ConfigFile {
         insert(
             "LLM_SEARCH_VERIFY_PROVIDERS",
             self.verify_providers.map(NameList::joined),
+        );
+        insert(
+            "LLM_SEARCH_RESEARCH_PROVIDERS",
+            self.research_providers.map(NameList::joined),
         );
         insert(
             "GROK_SEARCH_EXTRA_SOURCES",
@@ -526,6 +539,11 @@ impl Config {
                 "TINYFISH_FETCH_API_URL",
                 "https://api.fetch.tinyfish.ai",
             )),
+            tinyfish_research_api_url: normalize_plain_base(&get(
+                &map,
+                "TINYFISH_RESEARCH_API_URL",
+                "https://agent.tinyfish.ai",
+            )),
             tinyfish_api_key: map
                 .get("TINYFISH_API_KEY")
                 .cloned()
@@ -555,6 +573,7 @@ impl Config {
                 "LLM_SEARCH_VERIFY_PROVIDERS",
                 &["brave", "tavily"],
             ),
+            research_providers: name_list_or(&map, "LLM_SEARCH_RESEARCH_PROVIDERS", &["tavily"]),
             default_extra_sources: usize_value(&map, "GROK_SEARCH_EXTRA_SOURCES", 3),
             fallback_sources: usize_value(&map, "GROK_SEARCH_FALLBACK_SOURCES", 5),
             fetch_max_chars: optional_positive_usize(&map, "LLM_SEARCH_FETCH_MAX_CHARS"),
@@ -794,6 +813,9 @@ pub const CONFIG_TEMPLATE: &str = r#"# llm-search global configuration (GrokSear
 # verify_providers   = ["brave", "tavily"]
 #                                     # asked in parallel by mode=verify;
 #                                     # a single name may be a plain string
+# research_providers = "tavily"       # tried in order by mode=research, e.g.
+#                                     # ["exa", "tavily"]; valid: tavily, exa,
+#                                     # tinyfish, firecrawl, brave, grok
 
 # ── Endpoints (only set when using a self-hosted gateway) ─────
 # grok_api_url            = "https://api.x.ai"
@@ -801,6 +823,7 @@ pub const CONFIG_TEMPLATE: &str = r#"# llm-search global configuration (GrokSear
 # firecrawl_api_url       = "https://api.firecrawl.dev"
 # tinyfish_search_api_url = "https://api.search.tinyfish.ai"
 # tinyfish_fetch_api_url  = "https://api.fetch.tinyfish.ai"
+# tinyfish_research_api_url = "https://agent.tinyfish.ai"
 # exa_api_url             = "https://api.exa.ai"
 # keenable_api_url        = "https://api.keenable.ai"
 

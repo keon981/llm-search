@@ -14,16 +14,19 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::clock::{now_unix_seconds, utc_date};
-use crate::error::Result;
+use crate::error::{GrokSearchError, Result};
 use crate::model::search::{SearchFilters, SearchHints, TimeRange};
 use crate::model::source::Source;
+use crate::model::tool::WebSearchInput;
 use crate::providers::country::brave_country;
+use crate::research::{by_model, ResearchProvider, ResearchReport, ResearchStart};
 
-use super::http::{build_client, get_json_with_header_auth};
+use super::http::{build_client, get_json_with_header_auth, send_json};
 
 const AUTH_HEADER: &str = "X-Subscription-Token";
 
@@ -311,6 +314,75 @@ pub(crate) fn normalize_domain(domain: &str) -> Option<String> {
 
 fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// Brave Answers in research mode. It only streams, has no task id, and does
+/// not return citations.
+#[async_trait]
+impl ResearchProvider for BraveProvider {
+    fn used_inputs(&self, _input: &WebSearchInput) -> Vec<&'static str> {
+        vec!["country", "language", "safe_search"]
+    }
+
+    async fn start_research(
+        &self,
+        input: &WebSearchInput,
+        wait: Duration,
+    ) -> Result<ResearchStart> {
+        // Brave writes the answer after the research time is up and advises
+        // allowing twice that time.
+        let seconds = by_model(input, 120, 180, 300)
+            .min(wait.as_secs() / 2)
+            .max(1);
+        let request = self
+            .client
+            .post(format!("{}/res/v1/chat/completions", self.api_url))
+            .header(AUTH_HEADER, &self.api_key)
+            .timeout(Duration::from_secs(seconds * 2))
+            .json(&brave_research_body(input, seconds));
+        let raw = send_json(request, "Brave Answers")
+            .await
+            .map_err(|failure| failure.error)?;
+        Ok(ResearchStart::Done(ResearchReport {
+            content: parse_brave_answer(&raw)?,
+            ..ResearchReport::default()
+        }))
+    }
+}
+
+pub fn brave_research_body(input: &WebSearchInput, seconds: u64) -> Value {
+    let mut body = json!({
+        "messages": [{ "role": "user", "content": input.query.trim() }],
+        "stream": true,
+        "enable_research": true,
+        "research_maximum_number_of_seconds": seconds,
+    });
+    if let Some(code) = input.hints.country.as_deref().and_then(brave_country) {
+        body["country"] = json!(code);
+    }
+    if let Some(language) = &input.hints.language {
+        body["language"] = json!(language);
+    }
+    if let Some(safe) = input.hints.safe_search {
+        body["safesearch"] = json!(if safe { "strict" } else { "off" });
+    }
+    body
+}
+
+/// The stream mixes progress tags with the report, which is the text inside
+/// `<answer>`.
+pub fn parse_brave_answer(raw: &Value) -> Result<String> {
+    raw.pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .and_then(|text| text.rsplit_once("<answer>"))
+        .and_then(|(_, rest)| rest.split_once("</answer>"))
+        .map(|(answer, _)| answer.trim().to_string())
+        .filter(|answer| !answer.is_empty())
+        .ok_or_else(|| {
+            GrokSearchError::Provider(
+                "Brave Answers stream ended without a complete answer".to_string(),
+            )
+        })
 }
 
 #[cfg(test)]

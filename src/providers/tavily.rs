@@ -6,9 +6,15 @@ use crate::model::search::{
 use crate::model::source::{
     truncate_with_marker, BatchFetch, CrawlResult, FetchedPage, MapResult, Source,
 };
+use crate::model::tool::WebSearchInput;
 use crate::providers::country::tavily_country;
 use crate::providers::http::{build_client, send_json};
 use crate::providers::keyring::{is_key_scoped_status, KeyRing};
+use crate::research::{
+    completed, content_text, failure_reason, started_id, ResearchProvider, ResearchReport,
+    ResearchStart, ResearchState,
+};
+use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -1229,5 +1235,80 @@ mod key_ring_tests {
         let a = provider.keys.start();
         assert_eq!(clone.keys.start(), (a + 1) % 2);
         assert_eq!(provider.keys.start(), (a + 2) % 2);
+    }
+}
+
+#[async_trait]
+impl ResearchProvider for TavilyProvider {
+    fn used_inputs(&self, _input: &WebSearchInput) -> Vec<&'static str> {
+        vec![
+            "output_schema",
+            "citation_format",
+            "output_length",
+            "include_domains",
+            "exclude_domains",
+        ]
+    }
+
+    async fn start_research(
+        &self,
+        input: &WebSearchInput,
+        _wait: Duration,
+    ) -> Result<ResearchStart> {
+        let raw = self.research_start(&tavily_research_body(input)).await?;
+        started_id(&raw, "request_id", "Tavily")
+    }
+
+    async fn poll_research(&self, id: &str) -> Result<ResearchState> {
+        Ok(parse_tavily_research(&self.research_get(id).await?))
+    }
+}
+
+/// Body for `POST /research`.
+pub fn tavily_research_body(input: &WebSearchInput) -> Value {
+    let mut body = json!({ "input": input.query.trim() });
+    let object = body.as_object_mut().expect("literal object");
+    for (key, value) in &input.research {
+        object.insert(key.clone(), value.clone());
+    }
+    if !input.include_domains.is_empty() {
+        object.insert("include_domains".into(), json!(input.include_domains));
+    }
+    if !input.exclude_domains.is_empty() {
+        object.insert("exclude_domains".into(), json!(input.exclude_domains));
+    }
+    body
+}
+
+pub fn parse_tavily_research(raw: &Value) -> ResearchState {
+    let status = raw
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
+    match status {
+        "completed" => completed(ResearchReport {
+            content: content_text(raw.get("content")),
+            sources: raw
+                .get("sources")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let url = item.get("url").and_then(Value::as_str)?;
+                    let mut source = Source::new(url, "tavily");
+                    if let Some(title) = item.get("title").and_then(Value::as_str) {
+                        source = source.with_title(title);
+                    }
+                    source.favicon = item
+                        .get("favicon")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    Some(source)
+                })
+                .collect(),
+            note: None,
+        }),
+        "failed" => ResearchState::Failed(failure_reason(&[raw.get("error"), raw.get("detail")])),
+        other => ResearchState::Running(other.to_string()),
     }
 }

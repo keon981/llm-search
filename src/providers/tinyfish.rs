@@ -7,16 +7,23 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::error::{GrokSearchError, Result};
 use crate::model::search::SearchFilters;
 use crate::model::source::{FetchedPage, Source};
+use crate::model::tool::WebSearchInput;
+use crate::research::{
+    by_model, cited_sources, completed, content_text, failure_reason, poll_failure, started_id,
+    ResearchProvider, ResearchReport, ResearchStart, ResearchState,
+};
 
-use super::http::{build_client, get_json_with_header_auth, post_json_with_header_auth};
+use super::http::{build_client, get_json_with_header_auth, post_json_with_header_auth, send_json};
 
 const AUTH_HEADER: &str = "X-API-Key";
+const RESEARCH_API_URL: &str = "https://agent.tinyfish.ai";
 /// TinyFish caps `recency_minutes` at ten years.
 const MAX_RECENCY_MINUTES: u64 = 5_256_000;
 
@@ -25,6 +32,7 @@ pub struct TinyfishProvider {
     client: Client,
     search_api_url: String,
     fetch_api_url: String,
+    research_api_url: String,
     api_key: String,
 }
 
@@ -55,8 +63,14 @@ impl TinyfishProvider {
             client,
             search_api_url: search_api_url.into().trim_end_matches('/').to_string(),
             fetch_api_url: fetch_api_url.into().trim_end_matches('/').to_string(),
+            research_api_url: RESEARCH_API_URL.to_string(),
             api_key: api_key.into(),
         }
+    }
+
+    pub fn with_research_api_url(mut self, url: impl Into<String>) -> Self {
+        self.research_api_url = url.into().trim_end_matches('/').to_string();
+        self
     }
 
     pub async fn search(
@@ -181,4 +195,84 @@ pub fn parse_tinyfish_fetch(raw: &Value, url: &str) -> Result<FetchedPage> {
     Err(GrokSearchError::Provider(format!(
         "TinyFish fetch failed for {url}: {detail}"
     )))
+}
+
+/// TinyResearch: `POST /v1/automation/run-research-async`, then
+/// `GET /v1/research-run/{id}`.
+#[async_trait]
+impl ResearchProvider for TinyfishProvider {
+    fn used_inputs(&self, _input: &WebSearchInput) -> Vec<&'static str> {
+        vec!["include_domains", "exclude_domains", "language"]
+    }
+
+    async fn start_research(
+        &self,
+        input: &WebSearchInput,
+        _wait: Duration,
+    ) -> Result<ResearchStart> {
+        let raw = post_json_with_header_auth(
+            &self.client,
+            &format!("{}/v1/automation/run-research-async", self.research_api_url),
+            (AUTH_HEADER, &self.api_key),
+            &tinyfish_research_body(input),
+            "TinyFish",
+        )
+        .await?;
+        started_id(&raw, "research_run_id", "TinyFish")
+    }
+
+    async fn poll_research(&self, id: &str) -> Result<ResearchState> {
+        let request = self
+            .client
+            .get(format!("{}/v1/research-run/{id}", self.research_api_url))
+            .header(AUTH_HEADER, &self.api_key);
+        let raw = send_json(request, "TinyFish")
+            .await
+            .map_err(|failure| poll_failure(failure, id, "TinyFish"))?;
+        Ok(parse_tinyfish_run(&raw))
+    }
+}
+
+/// `include_domains` prefers those sites without excluding the rest, as
+/// Tavily research does.
+pub fn tinyfish_research_body(input: &WebSearchInput) -> Value {
+    let mut body = json!({
+        "query": input.query.trim(),
+        "mode": by_model(input, "deep", "deep", "max"),
+    });
+    if let Some(language) = &input.hints.language {
+        body["output_language"] = json!(language);
+    }
+    if !input.include_domains.is_empty() || !input.exclude_domains.is_empty() {
+        body["domain_filter"] = json!({
+            "mode": "include",
+            "domains": input.include_domains,
+            "block": input.exclude_domains,
+        });
+    }
+    body
+}
+
+pub fn parse_tinyfish_run(raw: &Value) -> ResearchState {
+    let status = raw
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("QUEUED");
+    match status {
+        "COMPLETED" => {
+            let field = |name: &str| raw.get("deep_result").and_then(|result| result.get(name));
+            completed(ResearchReport {
+                content: content_text(field("result")),
+                sources: cited_sources(field("citations"), "tinyfish"),
+                note: field("termination_reason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| *reason != "planner_done")
+                    .map(str::to_string),
+            })
+        }
+        "FAILED" | "CANCELLED" | "TIMED_OUT" => {
+            ResearchState::Failed(failure_reason(&[raw.get("error"), raw.get("status")]))
+        }
+        other => ResearchState::Running(other.to_ascii_lowercase()),
+    }
 }

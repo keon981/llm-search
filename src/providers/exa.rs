@@ -7,14 +7,20 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
 
 use crate::error::{GrokSearchError, Result};
 use crate::model::search::SearchFilters;
 use crate::model::source::{FetchedPage, Source};
+use crate::model::tool::WebSearchInput;
+use crate::research::{
+    by_model, cited_sources, completed, content_text, failure_reason, poll_failure, started_id,
+    ResearchProvider, ResearchReport, ResearchStart, ResearchState,
+};
 
-use super::http::{build_client, post_json_with_header_auth};
+use super::http::{build_client, post_json_with_header_auth, send_json};
 
 /// Exa's canonical auth channel. The docs also describe `Authorization:
 /// Bearer` as accepted, but every reference example uses this header — stick
@@ -247,4 +253,80 @@ pub fn parse_exa_contents(raw: &Value, url: &str) -> Result<FetchedPage> {
     Err(GrokSearchError::Provider(format!(
         "Exa contents failed for {url}: {detail}"
     )))
+}
+
+/// Exa Agent: `POST /agent/runs`, then `GET /agent/runs/{id}`.
+#[async_trait]
+impl ResearchProvider for ExaProvider {
+    fn used_inputs(&self, _input: &WebSearchInput) -> Vec<&'static str> {
+        vec!["output_schema"]
+    }
+
+    async fn start_research(
+        &self,
+        input: &WebSearchInput,
+        _wait: Duration,
+    ) -> Result<ResearchStart> {
+        let raw = post_json_with_header_auth(
+            &self.client,
+            &self.endpoint("agent/runs"),
+            (AUTH_HEADER, &self.api_key),
+            &exa_agent_body(input),
+            "Exa",
+        )
+        .await?;
+        started_id(&raw, "id", "Exa")
+    }
+
+    async fn poll_research(&self, id: &str) -> Result<ResearchState> {
+        let request = self
+            .client
+            .get(self.endpoint(&format!("agent/runs/{id}")))
+            .header(AUTH_HEADER, &self.api_key);
+        let raw = send_json(request, "Exa")
+            .await
+            .map_err(|failure| poll_failure(failure, id, "Exa"))?;
+        Ok(parse_exa_run(&raw))
+    }
+}
+
+pub fn exa_agent_body(input: &WebSearchInput) -> Value {
+    let mut body = json!({
+        "query": input.query.trim(),
+        "effort": by_model(input, "low", "medium", "high"),
+    });
+    if let Some(schema) = input.research.get("output_schema") {
+        body["outputSchema"] = schema.clone();
+    }
+    body
+}
+
+pub fn parse_exa_run(raw: &Value) -> ResearchState {
+    let status = raw
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("queued");
+    match status {
+        "completed" => {
+            let output = raw.get("output");
+            let field = |name: &str| {
+                output
+                    .and_then(|output| output.get(name))
+                    .filter(|value| !value.is_null())
+            };
+            completed(ResearchReport {
+                content: content_text(field("structured").or_else(|| field("text"))),
+                sources: cited_sources(field("grounding"), "exa"),
+                note: raw
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .filter(|reason| reason.ends_with("_reached"))
+                    .map(str::to_string),
+            })
+        }
+        "failed" | "cancelled" => {
+            ResearchState::Failed(failure_reason(&[raw.get("error"), raw.get("stopReason")]))
+        }
+        other => ResearchState::Running(other.to_string()),
+    }
 }

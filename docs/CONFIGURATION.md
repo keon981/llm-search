@@ -67,8 +67,20 @@ claude mcp add --transport http llm-search https://<host>/mcp \
 | `LLM_SEARCH_QUICK_ORDER` | unset | `mode=quick` provider order, as `a,b,c` or `[a, b, c]`. Listed providers go first in that order; unlisted configured ones follow in the default order (Brave, Tavily, then the source chain). Listed but unconfigured providers are skipped. Unknown names fail at startup. |
 | `LLM_SEARCH_DEEP_ORDER` | unset | Same for `mode=deep` (default Tavily, Brave, then the source chain). |
 | `LLM_SEARCH_VERIFY_PROVIDERS` | `brave,tavily` | Providers `mode=verify` asks in parallel, as one name, `a,b,c` or `[a, b, c]`. Only these are asked; the rest of the chain is used when all of them fail. Unconfigured providers are skipped, unknown names fail at startup. |
+| `LLM_SEARCH_RESEARCH_PROVIDERS` | `tavily` | Providers `mode=research` tries in order, in the same forms. Valid names: `tavily`, `exa`, `tinyfish`, `firecrawl`, `brave`, `grok`. Unconfigured providers are skipped; a name without a research API fails at startup. |
 
-`mode=verify` merges its providers round-robin (each one's first result, then each one's second), so `max_results` never drops a provider that ranked behind another. `mode=research` uses Tavily Research on either engine. `provider_status` shows the order in effect for each mode.
+`mode=verify` merges its providers round-robin (each one's first result, then each one's second), so `max_results` never drops a provider that ranked behind another. `provider_status` shows the order in effect for each mode.
+
+`mode=research` works on either engine. It moves to the next provider only when one fails; a task still running at the wait limit returns its `research_id` instead. Inputs a provider has no equivalent for are not sent and are listed in `warnings`.
+
+| Provider | API | `research_model` `mini` / `auto` / `pro` | Also uses | Resumable |
+| --- | --- | --- | --- | --- |
+| `tavily` | Tavily Research | `mini` / `auto` / `pro` | `output_schema`, `citation_format`, `output_length`, `include_domains`, `exclude_domains` | yes, bare id |
+| `exa` | Exa Agent | effort `low` / `medium` / `high` | `output_schema` | yes, `exa:…` |
+| `tinyfish` | TinyResearch | mode `deep` / `deep` / `max` | `include_domains`, `exclude_domains`, `language` | yes, `tinyfish:…` |
+| `firecrawl` | Firecrawl Agent | effort `low` / `medium` / `high` | `output_schema` | yes, `firecrawl:…` |
+| `brave` | Brave Answers research mode | 120 / 180 / 300 s of research | `country`, `language`, `safe_search` | no; returns no `sources` |
+| `grok` | xAI multi-agent (`GROK_SEARCH_PROTOCOL=responses`) | effort `low` / `medium` / `high` | one of `include_domains` / `exclude_domains`, up to 5 | no |
 
 ## Brave
 
@@ -153,6 +165,7 @@ Search and fetch APIs built for agents (no credits consumed; rate limits apply �
 | `TINYFISH_API_KEY` | unset | Enables TinyFish search and fetch. One key serves both endpoints. |
 | `TINYFISH_SEARCH_API_URL` | `https://api.search.tinyfish.ai` | Search endpoint (GET). |
 | `TINYFISH_FETCH_API_URL` | `https://api.fetch.tinyfish.ai` | Fetch endpoint (POST). |
+| `TINYFISH_RESEARCH_API_URL` | `https://agent.tinyfish.ai` | TinyResearch endpoint (`mode=research`). |
 | `TINYFISH_ENABLED` | `true` | Set to `false` to disable TinyFish even if a key is configured. |
 
 Domain filters map to TinyFish's `include_domains` / `exclude_domains`. The date window maps to `recency_minutes`, which only has a lower bound, so TinyFish is skipped when `end_date` is set.
@@ -251,6 +264,7 @@ TOML keys use lowercase `snake_case`; env names use `UPPER_CASE`. The names are 
 | `quick_order` | `LLM_SEARCH_QUICK_ORDER` |
 | `deep_order` | `LLM_SEARCH_DEEP_ORDER` |
 | `verify_providers` (string or array) | `LLM_SEARCH_VERIFY_PROVIDERS` |
+| `research_providers` (string or array) | `LLM_SEARCH_RESEARCH_PROVIDERS` |
 | `source_providers` | `LLM_SEARCH_SOURCE_PROVIDERS` |
 | `brave_api_key` | `BRAVE_API_KEY` |
 | `brave_api_url` | `BRAVE_API_URL` |
@@ -264,6 +278,7 @@ TOML keys use lowercase `snake_case`; env names use `UPPER_CASE`. The names are 
 | `tinyfish_api_key` | `TINYFISH_API_KEY` |
 | `tinyfish_search_api_url` | `TINYFISH_SEARCH_API_URL` |
 | `tinyfish_fetch_api_url` | `TINYFISH_FETCH_API_URL` |
+| `tinyfish_research_api_url` | `TINYFISH_RESEARCH_API_URL` |
 | `tinyfish_enabled` | `TINYFISH_ENABLED` |
 | `firecrawl_api_key` | `FIRECRAWL_API_KEY` |
 | `firecrawl_api_url` | `FIRECRAWL_API_URL` |
